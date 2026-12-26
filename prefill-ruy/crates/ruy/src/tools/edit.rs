@@ -10,14 +10,15 @@ struct LineSpan<'a> {
     text: &'a str,
 }
 
-/// Replaces a unique occurrence of `old_str` with `new_str` inside `path`.
-/// Tries exact matching first, then trimmed line-block matching, and otherwise
-/// returns nearby lines as a hint so the caller can self-correct.
+/// Replaces occurrences of `old_str` with `new_str` inside `path`.
+/// When `replace_all` is false (default), requires a unique match (exact, then trimmed).
+/// When `replace_all` is true, replaces every exact occurrence in the file.
 pub fn edit_file(
     ws: &WorkspaceRoot,
     path: &str,
     old_str: &str,
     new_str: &str,
+    replace_all: bool,
 ) -> Result<String, String> {
     if old_str.is_empty() {
         return Err("old_str cannot be empty".to_string());
@@ -29,6 +30,14 @@ pub fn edit_file(
 
     // Pass 1: exact substring match.
     let exact_matches: Vec<usize> = content.match_indices(old_str).map(|(i, _)| i).collect();
+    if replace_all && !exact_matches.is_empty() {
+        let updated = content.replace(old_str, new_str);
+        atomic_write(&resolved, &updated)?;
+        return Ok(format!(
+            "edited {path} (replaced {} occurrences)",
+            exact_matches.len()
+        ));
+    }
     if exact_matches.len() == 1 {
         let idx = exact_matches[0];
         let line_no = line_number_at(&content, idx);
@@ -237,7 +246,7 @@ mod tests {
         let file = dir.path().join("main.rs");
         fs::write(&file, "fn main() {\n    let x = 1;\n}\n").unwrap();
 
-        let msg = edit_file(&ws, "main.rs", "let x = 1;", "let x = 42;").unwrap();
+        let msg = edit_file(&ws, "main.rs", "let x = 1;", "let x = 42;", false).unwrap();
         assert!(msg.contains("exact match"));
         assert!(msg.contains("line 2"));
         assert_eq!(
@@ -262,6 +271,7 @@ mod tests {
             "lib.rs",
             "  let a = 1;\n  let b = 2;",
             "    let a = 10;\n    let b = 20;",
+            false,
         )
         .unwrap();
         assert!(msg.contains("trimmed match"));
@@ -278,14 +288,21 @@ mod tests {
         let file = dir.path().join("dup.txt");
         fs::write(&file, "one\ntarget\ntwo\ntarget\nthree\n").unwrap();
 
-        let err = edit_file(&ws, "dup.txt", "target", "new").unwrap_err();
+        let err = edit_file(&ws, "dup.txt", "target", "new", false).unwrap_err();
         assert!(err.contains("2"));
         assert!(err.contains("4"));
 
-        let err_trimmed = edit_file(&ws, "dup.txt", "  target  ", "new").unwrap_err();
+        let err_trimmed = edit_file(&ws, "dup.txt", "  target  ", "new", false).unwrap_err();
         assert!(err_trimmed.contains("after trimming whitespace"));
         assert!(err_trimmed.contains("2"));
         assert!(err_trimmed.contains("4"));
+
+        let all = edit_file(&ws, "dup.txt", "target", "new", true).unwrap();
+        assert!(all.contains("2 occurrences"));
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "one\nnew\ntwo\nnew\nthree\n"
+        );
     }
 
     #[test]
@@ -304,6 +321,7 @@ mod tests {
             "app.rs",
             "fn compute_total(items: &[u64]) -> u64 {",
             "fn compute_total() {}",
+            false,
         )
         .unwrap_err();
         assert!(err.contains("Closest lines around line 3"));
@@ -316,7 +334,7 @@ mod tests {
         let ws = WorkspaceRoot::new(dir.path()).unwrap();
         fs::write(dir.path().join("a.txt"), "hello").unwrap();
 
-        let err = edit_file(&ws, "a.txt", "", "world").unwrap_err();
+        let err = edit_file(&ws, "a.txt", "", "world", false).unwrap_err();
         assert!(err.contains("empty"));
     }
 }

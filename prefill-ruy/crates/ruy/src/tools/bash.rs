@@ -3,10 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
+use super::os_sandbox::build_shell_command;
 use super::sandbox::WorkspaceRoot;
 use super::truncate::{MAX_TOOL_OUTPUT_BYTES, truncate_head_tail};
 
@@ -15,12 +15,23 @@ const MAX_TIMEOUT_SECS: u64 = 300;
 const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 const DRAIN_GRACE_MS: u64 = 250;
 
-/// Executes `command` via `sh -c` inside `ws.root()` with a timeout and
-/// Unix process-group cleanup (`killpg`) so background children cannot hang.
+/// Executes `command` inside `ws.root()` with timeout and process-group cleanup.
+#[cfg(test)]
 pub async fn run_bash(
     ws: &WorkspaceRoot,
     command: &str,
     timeout_secs: Option<u64>,
+) -> Result<String, String> {
+    run_bash_streaming(ws, command, timeout_secs, false, None).await
+}
+
+/// Executes `command` inside `ws.root()`, optionally sandboxed and streaming live chunks.
+pub async fn run_bash_streaming(
+    ws: &WorkspaceRoot,
+    command: &str,
+    timeout_secs: Option<u64>,
+    sandboxed: bool,
+    stream_tx: Option<mpsc::Sender<String>>,
 ) -> Result<String, String> {
     if command.trim().is_empty() {
         return Err("command cannot be empty".to_string());
@@ -29,11 +40,8 @@ pub async fn run_bash(
     let timeout_secs = timeout_secs
         .unwrap_or(DEFAULT_TIMEOUT_SECS)
         .clamp(1, MAX_TIMEOUT_SECS);
-    let mut cmd = Command::new("sh");
-    cmd.arg("-c")
-        .arg(command)
-        .current_dir(ws.root())
-        .stdout(Stdio::piped())
+    let mut cmd = build_shell_command(ws.root(), command, sandboxed);
+    cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
@@ -51,11 +59,11 @@ pub async fn run_bash(
     let out_task = child
         .stdout
         .take()
-        .map(|pipe| spawn_pipe_reader(pipe, Arc::clone(&stdout_buf)));
+        .map(|pipe| spawn_pipe_reader(pipe, Arc::clone(&stdout_buf), stream_tx.clone()));
     let err_task = child
         .stderr
         .take()
-        .map(|pipe| spawn_pipe_reader(pipe, Arc::clone(&stderr_buf)));
+        .map(|pipe| spawn_pipe_reader(pipe, Arc::clone(&stderr_buf), stream_tx));
 
     match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
         Ok(wait_result) => {
@@ -111,7 +119,11 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-fn spawn_pipe_reader<R>(mut pipe: R, buf: Arc<Mutex<Vec<u8>>>) -> JoinHandle<()>
+fn spawn_pipe_reader<R>(
+    mut pipe: R,
+    buf: Arc<Mutex<Vec<u8>>>,
+    stream_tx: Option<mpsc::Sender<String>>,
+) -> JoinHandle<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
@@ -121,6 +133,10 @@ where
             match pipe.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    if let Some(tx) = &stream_tx {
+                        let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
+                        let _ = tx.try_send(text);
+                    }
                     let mut locked = buf.lock().await;
                     if locked.len() < MAX_CAPTURE_BYTES {
                         let remaining = MAX_CAPTURE_BYTES - locked.len();

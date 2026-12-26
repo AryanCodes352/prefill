@@ -1,15 +1,20 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::time::Instant;
 
-use crate::engine::compaction::DEFAULT_CONTEXT_LIMIT;
-use crate::engine::permissions::RiskLevel;
+use crate::engine::permissions::{PermissionMode, RiskLevel};
 use crate::engine::state::{AgentState, UserCommand};
+use crate::pricing::context_limit_for;
+use crate::session::append_prompt_history;
+use crate::skills::SkillRegistry;
+use crate::tui::mouse::HitMap;
 use crate::tui::setup::ActiveModal;
+use crate::tui::tabs::TabBadge;
 use crate::types::{ReasoningEffort, TokenUsage};
 
 const MOUSE_SCROLL_STEP: u16 = 3;
-const TOAST_TICKS: u64 = 90;
+const TOAST_TICKS: u64 = 40;
 
 /// Single rendered entry in the TUI conversation feed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +49,14 @@ pub struct PendingApproval {
 pub enum UiAction {
     None,
     Send(UserCommand),
+    Copy(String),
+    NewTab,
+    CloseTab,
+    CloseTabAt(usize),
+    RenameTab(usize, String),
+    SwitchTab(usize),
+    NextTab,
+    PrevTab,
     Quit,
 }
 
@@ -53,6 +66,12 @@ pub struct AppState {
     pub model: String,
     pub web_provider: Option<String>,
     pub workspace_name: String,
+    pub workspace_root: PathBuf,
+    pub workspace_files: Vec<String>,
+    pub file_selected: usize,
+    pub tab_badges: Vec<TabBadge>,
+    pub skills: SkillRegistry,
+    pub permission_mode: PermissionMode,
     pub reasoning: ReasoningEffort,
     pub agent_state: AgentState,
     pub feed: Vec<FeedItem>,
@@ -68,9 +87,13 @@ pub struct AppState {
     pub queue: VecDeque<String>,
     pub pending_steers: usize,
     pub show_thinking: bool,
+    pub show_all_tools: bool,
     pub cmd_selected: usize,
     pub scroll_offset: u16,
     pub max_scroll: Cell<u16>,
+    pub hit_map: RefCell<HitMap>,
+    pub last_tab_click: Option<(usize, Instant)>,
+    pub needs_clear: bool,
     pub auto_scroll: bool,
     pub total_usage: TokenUsage,
     pub context_limit: usize,
@@ -90,11 +113,19 @@ impl AppState {
         workspace_name: impl Into<String>,
         reasoning: ReasoningEffort,
     ) -> Self {
+        let model_str = model.into();
+        let context_limit = context_limit_for(&model_str);
         Self {
             provider: provider.into(),
-            model: model.into(),
+            model: model_str,
             web_provider: None,
             workspace_name: workspace_name.into(),
+            workspace_root: PathBuf::from("."),
+            workspace_files: Vec::new(),
+            file_selected: 0,
+            tab_badges: Vec::new(),
+            skills: SkillRegistry::default(),
+            permission_mode: PermissionMode::Interactive,
             reasoning,
             agent_state: AgentState::Idle,
             feed: Vec::new(),
@@ -110,12 +141,16 @@ impl AppState {
             queue: VecDeque::new(),
             pending_steers: 0,
             show_thinking: false,
+            show_all_tools: false,
             cmd_selected: 0,
             scroll_offset: 0,
             max_scroll: Cell::new(0),
+            hit_map: RefCell::new(HitMap::default()),
+            last_tab_click: None,
+            needs_clear: false,
             auto_scroll: true,
             total_usage: TokenUsage::default(),
-            context_limit: DEFAULT_CONTEXT_LIMIT,
+            context_limit,
             tool_calls: 0,
             tool_errors: 0,
             tick: 0,
@@ -130,13 +165,16 @@ impl AppState {
         self.agent_state != AgentState::Idle
     }
 
-    pub fn advance_tick(&mut self) {
+    /// Advances the UI tick and returns `true` if a toast expired (requiring a redraw).
+    pub fn advance_tick(&mut self) -> bool {
         self.tick = self.tick.wrapping_add(1);
         if let Some((_, expires)) = &self.toast
             && self.tick >= *expires
         {
             self.toast = None;
+            return true;
         }
+        false
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {
@@ -149,6 +187,16 @@ impl AppState {
             "Thinking blocks: expanded"
         } else {
             "Thinking blocks: collapsed"
+        };
+        self.set_toast(label);
+    }
+
+    pub fn toggle_tools(&mut self) {
+        self.show_all_tools = !self.show_all_tools;
+        let label = if self.show_all_tools {
+            "Tool calls: expanded"
+        } else {
+            "Tool calls: compact"
         };
         self.set_toast(label);
     }
@@ -191,7 +239,7 @@ impl AppState {
     pub fn paste_text(&mut self, text: &str) {
         let single = text.replace(['\r', '\n'], "");
         match &mut self.modal {
-            Some(ActiveModal::ApiKeyInput { value, .. }) => {
+            Some(ActiveModal::ApiKeyInput { value, .. } | ActiveModal::RenameTab { value, .. }) => {
                 value.push_str(single.trim());
                 return;
             }
@@ -201,6 +249,17 @@ impl AppState {
                 }
                 | ActiveModal::ProviderPicker { query, selected }
                 | ActiveModal::WebSearchPicker { query, selected }
+                | ActiveModal::ThemePicker {
+                    query, selected, ..
+                }
+                | ActiveModal::SessionPicker {
+                    query, selected, ..
+                }
+                | ActiveModal::ModePicker { query, selected }
+                | ActiveModal::ReasoningPicker { query, selected }
+                | ActiveModal::SkillPicker {
+                    query, selected, ..
+                }
                 | ActiveModal::CommandPalette { query, selected },
             ) => {
                 query.push_str(single.trim());
@@ -213,6 +272,18 @@ impl AppState {
         self.input.insert_str(self.cursor, &normalized);
         self.cursor += normalized.len();
         self.history_idx = None;
+    }
+
+    /// Returns the most recent assistant message (or its last fenced code block when `code_only`).
+    pub fn last_assistant_text(&self, code_only: bool) -> Option<String> {
+        let text = self.feed.iter().rev().find_map(|item| match item {
+            FeedItem::Assistant(t) if !t.trim().is_empty() => Some(t.as_str()),
+            _ => None,
+        })?;
+        if !code_only {
+            return Some(text.to_string());
+        }
+        crate::tui::commands_extra::extract_last_code_block(text).map(str::to_string)
     }
 
     /// Pops the next queued prompt when idle (unless the previous run was cancelled).
@@ -245,9 +316,16 @@ impl AppState {
         }
     }
 
+    pub fn cycle_permission_mode(&mut self) -> UiAction {
+        self.permission_mode = self.permission_mode.cycle_next();
+        self.set_toast(format!("Mode: {}", self.permission_mode.label()));
+        UiAction::Send(UserCommand::SetPermissionMode(self.permission_mode))
+    }
+
     pub(super) fn record_history(&mut self, text: &str) {
         if self.history.last().map(String::as_str) != Some(text) {
             self.history.push(text.to_string());
+            append_prompt_history(text);
         }
     }
 }

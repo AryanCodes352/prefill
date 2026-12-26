@@ -21,8 +21,8 @@ fn tool_definitions_are_compact() {
         "{}B",
         serialized.len()
     );
-    assert_eq!(tool_definitions_for(false).len(), 6);
-    assert_eq!(tool_definitions_for(true).len(), 8);
+    assert_eq!(tool_definitions_for(false, false, false).len(), 6);
+    assert_eq!(tool_definitions_for(true, false, false).len(), 8);
     assert!(
         ["read_file", "search", "list_dir", "web_search", "web_fetch"]
             .into_iter()

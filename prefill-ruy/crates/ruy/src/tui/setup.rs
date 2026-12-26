@@ -4,13 +4,16 @@ use crate::config_store::{
     build_config_for_preset, find_preset, load_env_map, preset_has_key, save_env_var,
 };
 use crate::engine::state::UserCommand;
-use crate::presets::PRESETS;
+use crate::session::SessionSummary;
+use crate::skills::SkillMeta;
 use crate::tui::app::{AppState, UiAction};
 use crate::tui::commands::execute_slash_command;
+use crate::tui::commands_extra::handle_picker_modal_key;
+use crate::tui::setup_filters::step_search_list;
 pub use crate::tui::setup_filters::{
-    filtered_models, filtered_palette, filtered_presets, filtered_search_presets,
-    models_for_provider,
+    filtered_models, filtered_palette, filtered_presets, filtered_search_presets, filtered_sessions,
 };
+use crate::tui::theme::{filtered_themes, set_theme_by_name};
 
 /// Interactive setup & command overlay modals.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +30,29 @@ pub enum ActiveModal {
         query: String,
         selected: usize,
     },
+    ThemePicker {
+        query: String,
+        selected: usize,
+        previous: &'static str,
+    },
+    SessionPicker {
+        query: String,
+        selected: usize,
+        sessions: Vec<SessionSummary>,
+    },
+    ModePicker {
+        query: String,
+        selected: usize,
+    },
+    ReasoningPicker {
+        query: String,
+        selected: usize,
+    },
+    SkillPicker {
+        query: String,
+        selected: usize,
+        skills: Vec<SkillMeta>,
+    },
     ModelPicker {
         query: String,
         selected: usize,
@@ -39,51 +65,13 @@ pub enum ActiveModal {
         save_to_env: bool,
         is_web: bool,
     },
+    RenameTab {
+        tab_idx: usize,
+        value: String,
+    },
 }
 
 impl AppState {
-    pub fn open_command_palette(&mut self) {
-        self.modal = Some(ActiveModal::CommandPalette {
-            query: String::new(),
-            selected: 0,
-        });
-    }
-
-    pub fn open_provider_modal(&mut self) {
-        let selected = PRESETS
-            .iter()
-            .position(|p| p.name == self.provider)
-            .unwrap_or(0);
-        self.modal = Some(ActiveModal::ProviderPicker {
-            query: String::new(),
-            selected,
-        });
-    }
-
-    pub fn open_model_modal(&mut self) {
-        let suggestions = models_for_provider(&self.provider);
-        let selected = suggestions
-            .iter()
-            .position(|&m| m == self.model)
-            .unwrap_or(0);
-        self.modal = Some(ActiveModal::ModelPicker {
-            query: String::new(),
-            selected,
-            suggestions,
-        });
-    }
-
-    pub fn open_key_modal(&mut self, provider_name: &str) {
-        let preset = find_preset(provider_name).unwrap_or(&PRESETS[0]);
-        self.modal = Some(ActiveModal::ApiKeyInput {
-            provider_name: preset.name.to_string(),
-            env_var: preset.env_var.to_string(),
-            value: String::new(),
-            save_to_env: true,
-            is_web: false,
-        });
-    }
-
     pub fn apply_provider_switch(&mut self, name: &str) -> UiAction {
         let Some(preset) = find_preset(name) else {
             self.set_toast(format!("Unknown provider '{name}' · run /provider to list"));
@@ -185,7 +173,9 @@ impl AppState {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c')) {
-            self.modal = None;
+            if let Some(ActiveModal::ThemePicker { previous, .. }) = self.modal.take() {
+                let _ = set_theme_by_name(previous);
+            }
             return UiAction::None;
         }
         let Some(modal) = self.modal.take() else {
@@ -237,6 +227,53 @@ impl AppState {
                 self.modal = Some(ActiveModal::WebSearchPicker { query, selected });
                 UiAction::None
             }
+            ActiveModal::ThemePicker {
+                mut query,
+                mut selected,
+                previous,
+            } => {
+                let list = filtered_themes(&query);
+                if step_search_list(key.code, ctrl, alt, &mut query, &mut selected, list.len()) {
+                    return list
+                        .get(selected)
+                        .map_or(UiAction::None, |t| self.apply_theme_switch(t.name, true));
+                }
+                let updated = filtered_themes(&query);
+                if let Some(t) = updated.get(selected) {
+                    let _ = set_theme_by_name(t.name);
+                }
+                self.modal = Some(ActiveModal::ThemePicker {
+                    query,
+                    selected,
+                    previous,
+                });
+                UiAction::None
+            }
+            ActiveModal::SessionPicker {
+                mut query,
+                mut selected,
+                sessions,
+            } => {
+                let list = filtered_sessions(&query, &sessions);
+                if step_search_list(key.code, ctrl, alt, &mut query, &mut selected, list.len()) {
+                    return list
+                        .get(selected)
+                        .copied()
+                        .cloned()
+                        .map_or(UiAction::None, |s| self.apply_session_switch(&s));
+                }
+                self.modal = Some(ActiveModal::SessionPicker {
+                    query,
+                    selected,
+                    sessions,
+                });
+                UiAction::None
+            }
+            other @ (ActiveModal::ModePicker { .. }
+            | ActiveModal::ReasoningPicker { .. }
+            | ActiveModal::SkillPicker { .. }) => {
+                handle_picker_modal_key(self, other, key.code, ctrl, alt)
+            }
             ActiveModal::ModelPicker {
                 mut query,
                 mut selected,
@@ -285,32 +322,26 @@ impl AppState {
                 });
                 UiAction::None
             }
+            ActiveModal::RenameTab { tab_idx, mut value } => {
+                match key.code {
+                    KeyCode::Backspace => {
+                        value.pop();
+                    }
+                    KeyCode::Char(ch) if !ctrl && !alt && value.chars().count() < 24 => {
+                        value.push(ch);
+                    }
+                    KeyCode::Enter => {
+                        let trimmed = value.trim().to_string();
+                        if !trimmed.is_empty() {
+                            return UiAction::RenameTab(tab_idx, trimmed);
+                        }
+                        return UiAction::None;
+                    }
+                    _ => {}
+                }
+                self.modal = Some(ActiveModal::RenameTab { tab_idx, value });
+                UiAction::None
+            }
         }
     }
-}
-
-/// Applies search-list navigation/editing; returns `true` when `Enter` confirms selection.
-fn step_search_list(
-    code: KeyCode,
-    ctrl: bool,
-    alt: bool,
-    query: &mut String,
-    selected: &mut usize,
-    len: usize,
-) -> bool {
-    match code {
-        KeyCode::Up => *selected = selected.saturating_sub(1),
-        KeyCode::Down => *selected = (*selected + 1).min(len.saturating_sub(1)),
-        KeyCode::Backspace => {
-            query.pop();
-            *selected = 0;
-        }
-        KeyCode::Char(ch) if !ctrl && !alt => {
-            query.push(ch);
-            *selected = 0;
-        }
-        KeyCode::Enter => return true,
-        _ => {}
-    }
-    false
 }

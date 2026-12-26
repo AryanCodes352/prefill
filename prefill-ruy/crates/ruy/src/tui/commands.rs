@@ -1,5 +1,9 @@
 use crate::engine::state::UserCommand;
 use crate::tui::app::{AppState, FeedItem, UiAction};
+use crate::tui::commands_extra::{
+    handle_mode_cmd, handle_rename_cmd, handle_rewind_cmd, handle_sessions_cmd,
+    handle_skill_load_cmd, handle_skills_cmd, handle_tab_cmd,
+};
 use crate::types::ReasoningEffort;
 
 /// Metadata for a slash command shown in the interactive `/` palette.
@@ -37,6 +41,24 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         takes_args: false,
     },
     SlashCommand {
+        name: "/theme",
+        usage: "/theme [name]",
+        description: "Switch light or dark TUI theme (10 built-in themes)",
+        takes_args: false,
+    },
+    SlashCommand {
+        name: "/copy",
+        usage: "/copy [code]",
+        description: "Copy last response (or last code block) via OSC 52 (Ctrl+Y)",
+        takes_args: false,
+    },
+    SlashCommand {
+        name: "/tools",
+        usage: "/tools",
+        description: "Toggle compact vs. expanded tool call rows (Ctrl+O)",
+        takes_args: false,
+    },
+    SlashCommand {
         name: "/steer",
         usage: "/steer <msg>",
         description: "Inject steering guidance into active run (or Alt+S)",
@@ -50,9 +72,63 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/reasoning",
-        usage: "/reasoning <off|low|medium|high>",
-        description: "Switch reasoning effort level live",
+        usage: "/reasoning [level]",
+        description: "Pick reasoning/thinking level (off, low, medium, high)",
+        takes_args: false,
+    },
+    SlashCommand {
+        name: "/mode",
+        usage: "/mode [name]",
+        description: "Pick agent mode (plan, ask, build, auto) or Alt+M",
+        takes_args: false,
+    },
+    SlashCommand {
+        name: "/rewind",
+        usage: "/rewind [n]",
+        description: "Restore files & history to n turns ago (default 1)",
+        takes_args: false,
+    },
+    SlashCommand {
+        name: "/skills",
+        usage: "/skills",
+        description: "List discovered SKILL.md skills",
+        takes_args: false,
+    },
+    SlashCommand {
+        name: "/skill",
+        usage: "/skill <name>",
+        description: "Load a skill into the conversation",
         takes_args: true,
+    },
+    SlashCommand {
+        name: "/sessions",
+        usage: "/sessions",
+        description: "Browse and resume saved sessions interactively",
+        takes_args: false,
+    },
+    SlashCommand {
+        name: "/new",
+        usage: "/new",
+        description: "Open a new concurrent tab (or press Alt+T)",
+        takes_args: false,
+    },
+    SlashCommand {
+        name: "/tab",
+        usage: "/tab <n>",
+        description: "Switch to tab n (or Alt+1..9, Alt+[ / Alt+])",
+        takes_args: true,
+    },
+    SlashCommand {
+        name: "/close",
+        usage: "/close",
+        description: "Close the current tab (or press Alt+W)",
+        takes_args: false,
+    },
+    SlashCommand {
+        name: "/rename",
+        usage: "/rename [title]",
+        description: "Rename current tab (or double/right-click tab, Alt+R)",
+        takes_args: false,
     },
     SlashCommand {
         name: "/thinking",
@@ -87,10 +163,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
 ];
 
 const HELP_SUMMARY: &str = "\
-Keys: Enter send/queue · Alt+S steer · Alt+Enter newline · Alt+↑ pop queue · \
-Ctrl+T thinking · PgUp/Dn or wheel scroll · Esc/Ctrl+C cancel\n\
-Setup: /provider [name]  /model [id]  /key [api_key]  /reasoning <off|low|medium|high>\n\
-Flow:  /steer <msg>  /queue [clear]  /thinking  /compact  /clear  /quit";
+Keys: Enter send/queue · Alt+S steer · Alt+M mode · Alt+T new tab · Alt+W close tab · Alt+1..9 switch tab · \
+Shift+Tab reason · Ctrl+Y copy · Ctrl+O tools · Ctrl+T thinking · Esc/Ctrl+C cancel\n\
+Setup: /provider [name]  /model [id]  /key [api_key]  /mode <ask|auto-edit|plan|auto>  /reasoning <off|low|medium|high>\n\
+Flow:  /sessions  /new  /tab <n>  /close  /skills  /skill <name>  /rewind [n]  /compact  /clear  !cmd  @file  /quit";
 
 /// Returns matching slash commands when the composer is actively completing a `/` command.
 pub fn matching_commands(input: &str) -> Vec<&'static SlashCommand> {
@@ -118,6 +194,19 @@ pub fn execute_slash_command(app: &mut AppState, raw: &str) -> UiAction {
             UiAction::None
         }
         "/quit" | "/exit" => UiAction::Quit,
+        "/theme" => {
+            if arg.is_empty() {
+                app.open_theme_modal();
+                UiAction::None
+            } else {
+                app.apply_theme_switch(arg, true)
+            }
+        }
+        "/copy" => app.copy_last_response(arg.eq_ignore_ascii_case("code")),
+        "/tools" => {
+            app.toggle_tools();
+            UiAction::None
+        }
         "/provider" => {
             if arg.is_empty() {
                 app.open_provider_modal();
@@ -169,6 +258,15 @@ pub fn execute_slash_command(app: &mut AppState, raw: &str) -> UiAction {
         }
         "/queue" => handle_queue_cmd(app, arg),
         "/reasoning" => handle_reasoning_cmd(app, arg),
+        "/mode" => handle_mode_cmd(app, arg),
+        "/rewind" => handle_rewind_cmd(app, arg),
+        "/skills" => handle_skills_cmd(app),
+        "/skill" => handle_skill_load_cmd(app, arg),
+        "/sessions" => handle_sessions_cmd(app),
+        "/new" => UiAction::NewTab,
+        "/close" => UiAction::CloseTab,
+        "/rename" => handle_rename_cmd(app, arg),
+        "/tab" => handle_tab_cmd(app, arg),
         "/compact" => {
             if app.is_busy() {
                 app.set_toast("Wait for current turn to finish before /compact");
@@ -224,18 +322,11 @@ fn handle_queue_cmd(app: &mut AppState, arg: &str) -> UiAction {
 
 fn handle_reasoning_cmd(app: &mut AppState, arg: &str) -> UiAction {
     if arg.is_empty() {
-        app.set_toast(format!(
-            "Reasoning is currently {:?} · use /reasoning off|low|medium|high",
-            app.reasoning
-        ));
+        app.open_reasoning_modal();
         return UiAction::None;
     }
     match ReasoningEffort::parse(arg) {
-        Ok(effort) => {
-            app.reasoning = effort;
-            app.set_toast(format!("Reasoning set to {arg}"));
-            UiAction::Send(UserCommand::SetReasoning(effort))
-        }
+        Ok(effort) => app.apply_reasoning_choice(effort),
         Err(_) => {
             app.set_toast("Expected: /reasoning off|low|medium|high");
             UiAction::None

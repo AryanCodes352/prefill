@@ -1,9 +1,42 @@
-use crate::config_store::{load_env_map, save_env_var};
+use crossterm::event::KeyCode;
+
+use crate::config_store::{find_preset, load_env_map, save_env_var};
 use crate::engine::state::UserCommand;
 use crate::presets::{PRESETS, Preset};
+use crate::session::{SessionStore, SessionSummary, list_sessions};
 use crate::tools::web::{SEARCH_PRESETS, SearchPreset, WebSearchConfig, find_search_preset};
-use crate::tui::app::{AppState, UiAction};
+use crate::tui::app::{AppState, FeedItem, UiAction};
 use crate::tui::commands::{SLASH_COMMANDS, SlashCommand};
+use crate::tui::theme::{active_theme, all_themes, set_theme_by_name};
+use crate::types::{ContentBlock, Message, Role};
+
+impl crate::tui::app::AppState {
+    pub fn open_theme_modal(&mut self) {
+        let current = active_theme().name;
+        let selected = all_themes()
+            .iter()
+            .position(|t| t.name == current)
+            .unwrap_or(0);
+        self.modal = Some(crate::tui::setup::ActiveModal::ThemePicker {
+            query: String::new(),
+            selected,
+            previous: current,
+        });
+    }
+
+    pub fn apply_theme_switch(&mut self, name: &str, persist: bool) -> crate::tui::app::UiAction {
+        let Some(theme) = set_theme_by_name(name) else {
+            self.set_toast(format!("Unknown theme '{name}' · run /theme to browse"));
+            return crate::tui::app::UiAction::None;
+        };
+        if persist {
+            let _ = save_env_var("RUY_THEME", theme.name);
+        }
+        self.modal = None;
+        self.set_toast(format!("Theme: {}", theme.label));
+        crate::tui::app::UiAction::None
+    }
+}
 use crate::tui::setup::ActiveModal;
 
 /// Curated model suggestions per provider preset.
@@ -78,6 +111,48 @@ pub fn filtered_palette(query: &str) -> Vec<&'static SlashCommand> {
 }
 
 impl AppState {
+    pub fn open_command_palette(&mut self) {
+        self.modal = Some(ActiveModal::CommandPalette {
+            query: String::new(),
+            selected: 0,
+        });
+    }
+
+    pub fn open_provider_modal(&mut self) {
+        let selected = PRESETS
+            .iter()
+            .position(|p| p.name == self.provider)
+            .unwrap_or(0);
+        self.modal = Some(ActiveModal::ProviderPicker {
+            query: String::new(),
+            selected,
+        });
+    }
+
+    pub fn open_model_modal(&mut self) {
+        let suggestions = models_for_provider(&self.provider);
+        let selected = suggestions
+            .iter()
+            .position(|&m| m == self.model)
+            .unwrap_or(0);
+        self.modal = Some(ActiveModal::ModelPicker {
+            query: String::new(),
+            selected,
+            suggestions,
+        });
+    }
+
+    pub fn open_key_modal(&mut self, provider_name: &str) {
+        let preset = find_preset(provider_name).unwrap_or(&PRESETS[0]);
+        self.modal = Some(ActiveModal::ApiKeyInput {
+            provider_name: preset.name.to_string(),
+            env_var: preset.env_var.to_string(),
+            value: String::new(),
+            save_to_env: true,
+            is_web: false,
+        });
+    }
+
     pub fn open_web_modal(&mut self) {
         let selected = self
             .web_provider
@@ -141,4 +216,123 @@ impl AppState {
         self.set_toast(format!("Web search ready: {}{}", preset.name, note));
         UiAction::Send(UserCommand::SetWebSearch(Some(cfg)))
     }
+
+    pub fn open_session_modal(&mut self) {
+        let sessions: Vec<SessionSummary> = list_sessions()
+            .into_iter()
+            .filter(|s| s.message_count > 0)
+            .collect();
+        if sessions.is_empty() {
+            self.set_toast("No saved sessions yet (~/.local/share/ruy/sessions/)");
+            return;
+        }
+        self.modal = Some(ActiveModal::SessionPicker {
+            query: String::new(),
+            selected: 0,
+            sessions,
+        });
+    }
+
+    pub fn open_rename_tab_modal(&mut self, tab_idx: usize) {
+        let current = self
+            .tab_badges
+            .get(tab_idx)
+            .map(|b| b.title.clone())
+            .unwrap_or_default();
+        self.modal = Some(ActiveModal::RenameTab {
+            tab_idx,
+            value: current,
+        });
+    }
+
+    pub fn apply_session_switch(&mut self, summary: &SessionSummary) -> UiAction {
+        match SessionStore::load_messages(&summary.path) {
+            Ok(messages) => {
+                self.feed.clear();
+                self.queue.clear();
+                self.streaming_text.clear();
+                self.streaming_thinking.clear();
+                self.pending_approval = None;
+                self.scroll_offset = 0;
+                self.auto_scroll = true;
+                self.modal = None;
+                self.needs_clear = true;
+                restore_feed_from_messages(self, &messages);
+                self.set_toast(format!("Resumed {} ({} msgs)", summary.id, messages.len()));
+                UiAction::Send(UserCommand::LoadSession {
+                    path: summary.path.clone(),
+                    messages,
+                })
+            }
+            Err(err) => {
+                self.set_toast(format!("Resume failed: {err}"));
+                UiAction::None
+            }
+        }
+    }
+}
+
+pub fn filtered_sessions<'a>(
+    query: &str,
+    sessions: &'a [SessionSummary],
+) -> Vec<&'a SessionSummary> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return sessions.iter().collect();
+    }
+    sessions
+        .iter()
+        .filter(|s| {
+            s.id.to_ascii_lowercase().contains(&q)
+                || s.model.to_ascii_lowercase().contains(&q)
+                || s.workspace.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+pub(crate) fn restore_feed_from_messages(app: &mut AppState, messages: &[Message]) {
+    for msg in messages {
+        let text: String = msg
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.trim().is_empty() {
+            continue;
+        }
+        match msg.role {
+            Role::User => app.feed.push(FeedItem::User(text)),
+            Role::Assistant => app.feed.push(FeedItem::Assistant(text)),
+        }
+    }
+}
+
+/// Applies search-list navigation/editing; returns `true` when `Enter` confirms selection.
+pub(crate) fn step_search_list(
+    code: KeyCode,
+    ctrl: bool,
+    alt: bool,
+    query: &mut String,
+    selected: &mut usize,
+    len: usize,
+) -> bool {
+    match code {
+        KeyCode::Up => *selected = selected.saturating_sub(1),
+        KeyCode::Down => *selected = (*selected + 1).min(len.saturating_sub(1)),
+        KeyCode::Backspace => {
+            query.pop();
+            *selected = 0;
+        }
+        KeyCode::Char(ch) if !ctrl && !alt => {
+            query.push(ch);
+            *selected = 0;
+        }
+        KeyCode::Enter => return true,
+        _ => {}
+    }
+    false
 }

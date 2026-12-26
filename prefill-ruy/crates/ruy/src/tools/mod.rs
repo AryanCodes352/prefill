@@ -1,17 +1,26 @@
 pub mod bash;
 pub mod edit;
 pub mod files;
+pub mod os_sandbox;
 pub mod sandbox;
+pub mod schema;
 pub mod search;
+pub mod subagent;
 pub mod truncate;
 pub mod web;
 
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::Value;
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
+
+#[cfg(test)]
+pub use self::schema::tool_definitions;
+pub use self::schema::{ToolDefinition, tool_definitions_for};
 
 use self::sandbox::WorkspaceRoot;
 use self::web::WebSearchConfig;
+use crate::provider::Provider;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCall {
@@ -45,13 +54,6 @@ impl ToolOutput {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ToolDefinition {
-    pub name: &'static str,
-    pub description: &'static str,
-    pub input_schema: Value,
-}
-
 #[derive(Deserialize)]
 struct ReadFileArgs {
     path: String,
@@ -68,6 +70,7 @@ struct EditFileArgs {
     path: String,
     old_str: String,
     new_str: String,
+    replace_all: Option<bool>,
 }
 #[derive(Deserialize)]
 struct SearchArgs {
@@ -95,102 +98,17 @@ struct WebSearchArgs {
 struct WebFetchArgs {
     url: String,
 }
-
-fn def(
-    name: &'static str,
-    description: &'static str,
-    props: Value,
-    req: &[&str],
-) -> ToolDefinition {
-    let input_schema = if req.is_empty() {
-        json!({ "type": "object", "properties": props })
-    } else {
-        json!({ "type": "object", "properties": props, "required": req })
-    };
-    ToolDefinition {
-        name,
-        description,
-        input_schema,
-    }
-}
-
-/// Returns compact JSON schemas for the 6 built-in workspace tools.
-#[cfg(test)]
-pub fn tool_definitions() -> Vec<ToolDefinition> {
-    tool_definitions_for(false)
-}
-
-/// Returns workspace tool schemas, appending `web_search` and `web_fetch` when enabled.
-pub fn tool_definitions_for(include_web: bool) -> Vec<ToolDefinition> {
-    let s = json!({ "type": "string" });
-    let i = json!({ "type": "integer" });
-    let mut defs = vec![
-        def(
-            "read_file",
-            "Read a UTF-8 file with line numbers.",
-            json!({
-                "path": s,
-                "offset": { "type": "integer", "description": "1-based start line" },
-                "limit": { "type": "integer", "description": "max lines (default 200)" }
-            }),
-            &["path"],
-        ),
-        def(
-            "write_file",
-            "Create or overwrite a file atomically.",
-            json!({ "path": s, "content": s }),
-            &["path", "content"],
-        ),
-        def(
-            "edit_file",
-            "Replace one unique match in a file.",
-            json!({ "path": s, "old_str": s, "new_str": s }),
-            &["path", "old_str", "new_str"],
-        ),
-        def(
-            "search",
-            "Search text in workspace files.",
-            json!({ "pattern": s, "path": s, "glob": s, "max_results": i }),
-            &["pattern"],
-        ),
-        def(
-            "list_dir",
-            "List directory entries.",
-            json!({ "path": s, "depth": i }),
-            &[],
-        ),
-        def(
-            "bash",
-            "Run a shell command in workspace root.",
-            json!({
-                "command": s,
-                "timeout_secs": { "type": "integer", "description": "default 30, max 300" }
-            }),
-            &["command"],
-        ),
-    ];
-    if include_web {
-        defs.push(def(
-            "web_search",
-            "Search the live internet for docs, APIs, or current information.",
-            json!({ "query": s, "max_results": i }),
-            &["query"],
-        ));
-        defs.push(def(
-            "web_fetch",
-            "Fetch an http(s) URL and return readable plain text.",
-            json!({ "url": s }),
-            &["url"],
-        ));
-    }
-    defs
+#[derive(Deserialize)]
+struct SubagentArgs {
+    task: String,
+    max_turns: Option<u32>,
 }
 
 /// Returns `true` for side-effect-free tools that can run concurrently in batches.
 pub fn is_read_only(name: &str) -> bool {
     matches!(
         name,
-        "read_file" | "search" | "list_dir" | "web_search" | "web_fetch"
+        "read_file" | "search" | "list_dir" | "web_search" | "web_fetch" | "subagent"
     )
 }
 
@@ -199,11 +117,24 @@ pub fn is_read_only(name: &str) -> bool {
 pub struct ToolRunner {
     ws: WorkspaceRoot,
     web: Option<WebSearchConfig>,
+    subagent_provider: Option<Provider>,
+    sandbox_bash: bool,
+    read_only_only: bool,
 }
 
 impl ToolRunner {
     pub fn new(ws: WorkspaceRoot) -> Self {
-        Self { ws, web: None }
+        Self {
+            ws,
+            web: None,
+            subagent_provider: None,
+            sandbox_bash: false,
+            read_only_only: false,
+        }
+    }
+
+    pub fn workspace(&self) -> &WorkspaceRoot {
+        &self.ws
     }
 
     pub fn with_web_search(mut self, web: Option<WebSearchConfig>) -> Self {
@@ -211,23 +142,65 @@ impl ToolRunner {
         self
     }
 
+    pub fn with_sandbox_bash(mut self, sandbox: bool) -> Self {
+        self.sandbox_bash = sandbox;
+        self
+    }
+
+    pub fn read_only_mode(mut self) -> Self {
+        self.read_only_only = true;
+        self
+    }
+
+    pub fn is_read_only_mode(&self) -> bool {
+        self.read_only_only
+    }
+
     pub fn set_web_search(&mut self, web: Option<WebSearchConfig>) {
         self.web = web;
+    }
+
+    pub fn set_subagent_provider(&mut self, provider: Option<Provider>) {
+        self.subagent_provider = provider;
     }
 
     pub fn has_web_search(&self) -> bool {
         self.web.is_some()
     }
 
+    pub fn has_subagent(&self) -> bool {
+        self.subagent_provider.is_some() && !self.read_only_only
+    }
+
     /// Executes a single tool call, turning all errors into `ToolOutput { is_error: true }`.
     pub async fn execute_one(&self, call: &ToolCall) -> ToolOutput {
+        self.execute_one_streaming(call, None).await
+    }
+
+    /// Executes a single tool call, optionally streaming bash output chunks to `delta_tx`.
+    pub async fn execute_one_streaming(
+        &self,
+        call: &ToolCall,
+        delta_tx: Option<mpsc::Sender<(String, String)>>,
+    ) -> ToolOutput {
         let result = match call.name.as_str() {
             "read_file" => parse_args::<ReadFileArgs>(call, "{path, offset?, limit?}")
                 .and_then(|a| files::read_file(&self.ws, &a.path, a.offset, a.limit)),
             "write_file" => parse_args::<WriteFileArgs>(call, "{path, content}")
                 .and_then(|a| files::write_file(&self.ws, &a.path, &a.content)),
-            "edit_file" => parse_args::<EditFileArgs>(call, "{path, old_str, new_str}")
-                .and_then(|a| edit::edit_file(&self.ws, &a.path, &a.old_str, &a.new_str)),
+            "edit_file" => {
+                parse_args::<EditFileArgs>(call, "{path, old_str, new_str, replace_all?}").and_then(
+                    |a| {
+                        edit::edit_file(
+                            &self.ws,
+                            &a.path,
+                            &a.old_str,
+                            &a.new_str,
+                            a.replace_all.unwrap_or(false),
+                        )
+                    },
+                )
+            }
             "search" => {
                 match parse_args::<SearchArgs>(call, "{pattern, path?, glob?, max_results?}") {
                     Ok(a) => {
@@ -246,7 +219,28 @@ impl ToolRunner {
             "list_dir" => parse_args::<ListDirArgs>(call, "{path?, depth?}")
                 .and_then(|a| search::list_dir(&self.ws, a.path.as_deref(), a.depth)),
             "bash" => match parse_args::<BashArgs>(call, "{command, timeout_secs?}") {
-                Ok(a) => bash::run_bash(&self.ws, &a.command, a.timeout_secs).await,
+                Ok(a) => {
+                    let forward = delta_tx.map(|tx| {
+                        let (chunk_tx, mut chunk_rx) = mpsc::channel::<String>(32);
+                        let id = call.id.clone();
+                        tokio::spawn(async move {
+                            while let Some(chunk) = chunk_rx.recv().await {
+                                if tx.send((id.clone(), chunk)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        chunk_tx
+                    });
+                    bash::run_bash_streaming(
+                        &self.ws,
+                        &a.command,
+                        a.timeout_secs,
+                        self.sandbox_bash,
+                        forward,
+                    )
+                    .await
+                }
                 Err(msg) => Err(msg),
             },
             "web_search" => match &self.web {
@@ -262,6 +256,21 @@ impl ToolRunner {
                 Ok(a) => web::web_fetch(&a.url).await,
                 Err(msg) => Err(msg),
             },
+            "subagent" => match &self.subagent_provider {
+                Some(provider) => match parse_args::<SubagentArgs>(call, "{task, max_turns?}") {
+                    Ok(a) => {
+                        subagent::run_subagent(
+                            provider.clone(),
+                            self.ws.clone(),
+                            a.task,
+                            a.max_turns,
+                        )
+                        .await
+                    }
+                    Err(msg) => Err(msg),
+                },
+                None => Err("subagent is unavailable without an active provider".into()),
+            },
             other => Err(format!(
                 "unknown tool '{other}' (available: read_file, write_file, edit_file, search, list_dir, bash)"
             )),
@@ -273,15 +282,26 @@ impl ToolRunner {
         }
     }
 
-    /// Runs consecutive read-only calls concurrently while serializing mutating
-    /// and unknown calls as barriers, strictly preserving call order.
+    #[cfg(test)]
     pub async fn execute_batch(&self, calls: &[ToolCall]) -> Vec<ToolOutput> {
+        self.execute_batch_streaming(calls, None).await
+    }
+
+    /// Runs consecutive read-only calls concurrently while serializing mutating calls.
+    pub async fn execute_batch_streaming(
+        &self,
+        calls: &[ToolCall],
+        delta_tx: Option<mpsc::Sender<(String, String)>>,
+    ) -> Vec<ToolOutput> {
         let mut outputs = Vec::with_capacity(calls.len());
         let mut idx = 0;
 
         while idx < calls.len() {
             if !is_read_only(&calls[idx].name) {
-                outputs.push(self.execute_one(&calls[idx]).await);
+                outputs.push(
+                    self.execute_one_streaming(&calls[idx], delta_tx.clone())
+                        .await,
+                );
                 idx += 1;
                 continue;
             }
@@ -292,7 +312,7 @@ impl ToolRunner {
             }
             let run = &calls[start..idx];
             if run.len() == 1 {
-                outputs.push(self.execute_one(&run[0]).await);
+                outputs.push(self.execute_one_streaming(&run[0], delta_tx.clone()).await);
                 continue;
             }
 

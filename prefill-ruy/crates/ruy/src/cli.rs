@@ -13,6 +13,12 @@ pub struct CliArgs {
     pub reasoning: ReasoningEffort,
     pub max_turns: usize,
     pub session: Option<String>,
+    pub continue_session: bool,
+    pub resume: Option<String>,
+    pub images: Vec<String>,
+    pub permission_mode: Option<String>,
+    pub sandbox: bool,
+    pub no_instructions: bool,
     pub version: bool,
     pub help: bool,
 }
@@ -28,6 +34,12 @@ impl Default for CliArgs {
             reasoning: ReasoningEffort::default(),
             max_turns: DEFAULT_MAX_TURNS,
             session: None,
+            continue_session: false,
+            resume: None,
+            images: Vec::new(),
+            permission_mode: None,
+            sandbox: false,
+            no_instructions: false,
             version: false,
             help: false,
         }
@@ -67,6 +79,14 @@ impl CliArgs {
                     parsed.max_turns = turns;
                 }
                 "--session" => parsed.session = Some(next_value(&mut iter, "--session")?),
+                "--continue" | "-c" => parsed.continue_session = true,
+                "--resume" | "-r" => parsed.resume = Some(next_value(&mut iter, "--resume")?),
+                "--image" | "-i" => parsed.images.push(next_value(&mut iter, "--image")?),
+                "--permission-mode" | "--mode" => {
+                    parsed.permission_mode = Some(next_value(&mut iter, "--permission-mode")?)
+                }
+                "--sandbox" => parsed.sandbox = true,
+                "--no-instructions" => parsed.no_instructions = true,
                 "--version" | "-V" => parsed.version = true,
                 "--help" | "-h" => parsed.help = true,
                 other => return Err(RuyError::InvalidArg(other.to_string())),
@@ -81,7 +101,7 @@ impl CliArgs {
 Usage: ruy [OPTIONS]
 
 Options:
-  -p, --prompt <TEXT>          Run a single prompt in headless mode
+  -p, --prompt <TEXT>          Run a single prompt in headless mode (reads piped stdin too)
       --json                   Emit structured JSON output
       --provider <NAME>        Provider (anthropic | openai | gemini | mistral | openrouter |
                                          deepseek | xai | gateway | opencode | opencode-go | ollama)
@@ -90,6 +110,12 @@ Options:
       --reasoning <LEVEL>      Reasoning effort: off | low | medium | high (default: low)
       --max-turns <N>          Maximum agent turns (default: 40)
       --session <PATH>         Write JSONL session log to PATH
+  -c, --continue               Resume the most recent saved session
+  -r, --resume <ID|PATH>       Resume a specific saved session by ID or path
+  -i, --image <PATH>           Attach an image (png/jpg/gif/webp); repeatable
+      --mode <MODE>            Permission mode: plan | ask | build | auto
+      --sandbox                Run bash commands inside OS sandbox (Seatbelt/bwrap)
+      --no-instructions        Skip loading AGENTS.md / CLAUDE.md and skills
   -V, --version                Print version
   -h, --help                   Print help"
     }

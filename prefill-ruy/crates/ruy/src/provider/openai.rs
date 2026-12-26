@@ -146,6 +146,7 @@ fn encode_message(msg: &Message, out: &mut Vec<Value>) {
     match msg.role {
         Role::User => {
             let mut texts = Vec::new();
+            let mut images: Vec<(&str, &str)> = Vec::new();
             for block in &msg.content {
                 match block {
                     ContentBlock::ToolResult {
@@ -158,10 +159,25 @@ fn encode_message(msg: &Message, out: &mut Vec<Value>) {
                         "content": content,
                     })),
                     ContentBlock::Text { text } => texts.push(text.as_str()),
+                    ContentBlock::Image { media_type, data } => {
+                        images.push((media_type.as_str(), data.as_str()));
+                    }
                     _ => {}
                 }
             }
-            if !texts.is_empty() {
+            if !images.is_empty() {
+                let mut parts: Vec<Value> = Vec::with_capacity(images.len() + 1);
+                if !texts.is_empty() {
+                    parts.push(json!({ "type": "text", "text": texts.join("\n\n") }));
+                }
+                for (media_type, data) in images {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": { "url": format!("data:{media_type};base64,{data}") },
+                    }));
+                }
+                out.push(json!({ "role": "user", "content": parts }));
+            } else if !texts.is_empty() {
                 out.push(json!({ "role": "user", "content": texts.join("\n\n") }));
             }
         }
@@ -183,7 +199,7 @@ fn encode_message(msg: &Message, out: &mut Vec<Value>) {
                             }
                         }));
                     }
-                    ContentBlock::ToolResult { .. } => {}
+                    ContentBlock::ToolResult { .. } | ContentBlock::Image { .. } => {}
                 }
             }
             let content = if texts.is_empty() && !tool_calls.is_empty() {

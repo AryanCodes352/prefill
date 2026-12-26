@@ -1,5 +1,8 @@
 use std::path::Path;
 
+use crate::instructions::LoadedInstructions;
+use crate::skills::SkillRegistry;
+
 /// Builds an ultra-compact coding-agent system prompt tuned for Turn-1 efficiency.
 pub fn system_prompt(workspace_root: &Path) -> String {
     format!(
@@ -10,6 +13,26 @@ pub fn system_prompt(workspace_root: &Path) -> String {
          - Stay strictly inside the workspace, never fabricate output, and end with a brief summary.",
         workspace_root.display()
     )
+}
+
+/// Builds the full system prompt, appending project instructions and skill index when present.
+pub fn build_system_prompt(
+    workspace_root: &Path,
+    instructions: Option<&LoadedInstructions>,
+    skills: Option<&SkillRegistry>,
+) -> String {
+    let mut prompt = system_prompt(workspace_root);
+    if let Some(inst) = instructions
+        && !inst.content.is_empty()
+    {
+        prompt.push_str(&inst.content);
+    }
+    if let Some(reg) = skills
+        && !reg.is_empty()
+    {
+        prompt.push_str(&reg.prompt_index());
+    }
+    prompt
 }
 
 #[cfg(test)]

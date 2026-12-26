@@ -1,9 +1,14 @@
 pub mod budget;
+pub mod compact_llm;
 pub mod compaction;
+pub mod diff_preview;
 mod loop_ctl;
 pub mod permissions;
+pub mod policy;
 pub mod prompt;
+pub mod rewind;
 pub mod state;
+mod tool_exec;
 mod turn;
 
 use std::collections::VecDeque;
@@ -13,16 +18,19 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 
 use self::budget::{LoopDetector, TurnBudget};
+use self::permissions::SessionAllowlist;
+use self::rewind::CheckpointStore;
 pub use self::state::EngineConfig;
 use self::state::{AgentEvent, AgentState, RunSummary, UserCommand};
+use self::tool_exec::{ToolExecCtx, resolve_and_run_tools};
 use self::turn::{
     StreamTurnOutcome, TurnControl, consume_steers, drain_steers, emit_state, extract_text,
-    extract_tool_calls, resolve_and_run_tools, stop_reason_label, stream_turn,
+    extract_tool_calls, stop_reason_label, stream_turn,
 };
 use crate::error::RuyError;
 use crate::metrics::{RunMetrics, TurnMetrics};
 use crate::provider::{ChatRequest, Provider};
-use crate::session::{SessionRecord, SessionStore};
+use crate::session::SessionStore;
 use crate::tools::{ToolDefinition, ToolRunner, tool_definitions_for};
 use crate::types::{ContentBlock, Message, Role};
 
@@ -35,6 +43,8 @@ pub struct AgentEngine {
     config: EngineConfig,
     messages: Vec<Message>,
     deferred_cmds: VecDeque<UserCommand>,
+    allowlist: SessionAllowlist,
+    checkpoints: CheckpointStore,
     session: Option<SessionStore>,
     state: AgentState,
 }
@@ -51,11 +61,18 @@ impl AgentEngine {
 
     pub fn with_optional_provider(
         provider: Option<Provider>,
-        tools: ToolRunner,
+        mut tools: ToolRunner,
         workspace_root: &Path,
         config: EngineConfig,
     ) -> Self {
-        let tool_defs = tool_definitions_for(tools.has_web_search());
+        if !tools.is_read_only_mode() {
+            tools.set_subagent_provider(provider.clone());
+        }
+        let tool_defs = tool_definitions_for(
+            tools.has_web_search(),
+            tools.has_subagent(),
+            tools.is_read_only_mode(),
+        );
         Self {
             provider,
             tools,
@@ -64,14 +81,11 @@ impl AgentEngine {
             config,
             messages: Vec::new(),
             deferred_cmds: VecDeque::new(),
+            allowlist: SessionAllowlist::default(),
+            checkpoints: CheckpointStore::default(),
             session: None,
             state: AgentState::Idle,
         }
-    }
-
-    pub fn with_session(mut self, session: SessionStore) -> Self {
-        self.session = Some(session);
-        self
     }
 
     #[cfg(test)]
@@ -94,10 +108,27 @@ impl AgentEngine {
         self.run_prompt_with_commands(prompt, None, event_tx).await
     }
 
-    /// Runs one prompt, optionally pausing on interactive tool approvals or cancel commands.
+    /// Runs one text prompt, optionally pausing on interactive tool approvals or cancel commands.
     pub async fn run_prompt_with_commands(
         &mut self,
         prompt: &str,
+        cmd_rx: Option<&mut mpsc::Receiver<UserCommand>>,
+        event_tx: &mpsc::Sender<AgentEvent>,
+    ) -> Result<RunSummary, RuyError> {
+        self.run_blocks_with_commands(
+            vec![ContentBlock::Text {
+                text: prompt.to_string(),
+            }],
+            cmd_rx,
+            event_tx,
+        )
+        .await
+    }
+
+    /// Runs one multimodal user turn (text + optional images).
+    pub async fn run_blocks_with_commands(
+        &mut self,
+        blocks: Vec<ContentBlock>,
         mut cmd_rx: Option<&mut mpsc::Receiver<UserCommand>>,
         event_tx: &mpsc::Sender<AgentEvent>,
     ) -> Result<RunSummary, RuyError> {
@@ -106,8 +137,22 @@ impl AgentEngine {
             let _ = event_tx.send(AgentEvent::Error(msg.clone())).await;
             return Err(RuyError::Config(msg));
         };
-        let user_msg = Message::user_text(prompt);
-        self.push_message(user_msg, event_tx).await;
+        let label = blocks
+            .iter()
+            .find_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.chars().take(48).collect::<String>()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "turn".to_string());
+        self.checkpoints.begin_turn(label, self.messages.len());
+        self.push_message(
+            Message {
+                role: Role::User,
+                content: blocks,
+            },
+            event_tx,
+        )
+        .await;
 
         let mut budget = TurnBudget::new(self.config.max_turns);
         let mut loop_detector = LoopDetector::new();
@@ -117,8 +162,12 @@ impl AgentEngine {
         let mut pending_steers: Vec<String> = Vec::new();
 
         while let Some(turn_num) = budget.next_turn() {
-            if let Some((before_tokens, after_tokens)) =
-                compaction::compact_if_needed(&mut self.messages, self.config.context_limit_tokens)
+            if let Some((before_tokens, after_tokens)) = compact_llm::compact_with_provider(
+                Some(&provider),
+                &mut self.messages,
+                self.config.context_limit_tokens,
+            )
+            .await
             {
                 emit_state(&mut self.state, AgentState::Compacting, event_tx).await;
                 metrics.compactions = metrics.compactions.saturating_add(1);
@@ -207,16 +256,16 @@ impl AgentEngine {
                 pending_steers: &mut pending_steers,
                 deferred_cmds: &mut self.deferred_cmds,
             };
-            let batch = resolve_and_run_tools(
-                &self.tools,
-                &tool_calls,
-                self.config.permission_mode,
-                &mut self.state,
-                &mut ctrl,
-                event_tx,
-                &mut loop_detector,
-            )
-            .await;
+            let mut exec_ctx = ToolExecCtx {
+                tools: &self.tools,
+                mode: self.config.permission_mode,
+                allowlist: &mut self.allowlist,
+                checkpoints: &mut self.checkpoints,
+                state: &mut self.state,
+                loop_detector: &mut loop_detector,
+            };
+            let batch =
+                resolve_and_run_tools(&mut exec_ctx, &tool_calls, &mut ctrl, event_tx).await;
 
             let tool_errors = batch.outputs.iter().filter(|o| o.is_error).count() as u32;
             let mut result_blocks: Vec<ContentBlock> = batch
@@ -280,43 +329,6 @@ impl AgentEngine {
 
         metrics.stop_reason = "max_turns".to_string();
         Ok(self.finish_run(final_text, metrics, event_tx).await)
-    }
-
-    async fn push_message(&mut self, message: Message, event_tx: &mpsc::Sender<AgentEvent>) {
-        if let Some(store) = &self.session
-            && let Err(err) = store.append(&SessionRecord::Message {
-                message: message.clone(),
-            })
-        {
-            let _ = event_tx
-                .send(AgentEvent::Error(format!("session log failed: {err}")))
-                .await;
-        }
-        self.messages.push(message);
-    }
-
-    async fn finish_run(
-        &mut self,
-        final_text: String,
-        metrics: RunMetrics,
-        event_tx: &mpsc::Sender<AgentEvent>,
-    ) -> RunSummary {
-        if let Some(store) = &self.session
-            && let Err(err) = store.append(&SessionRecord::Metrics {
-                metrics: metrics.clone(),
-            })
-        {
-            let _ = event_tx
-                .send(AgentEvent::Error(format!("session log failed: {err}")))
-                .await;
-        }
-        emit_state(&mut self.state, AgentState::Idle, event_tx).await;
-        let summary = RunSummary {
-            final_text,
-            metrics,
-        };
-        let _ = event_tx.send(AgentEvent::Done(summary.clone())).await;
-        summary
     }
 }
 

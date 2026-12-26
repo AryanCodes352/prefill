@@ -5,6 +5,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::engine::state::UserCommand;
 use crate::tui::app::{AppState, FeedItem, UiAction};
 use crate::tui::commands::{execute_slash_command, matching_commands};
+use crate::tui::composer::{
+    move_cursor_vertical, next_char_boundary, next_word_boundary, prev_char_boundary,
+    prev_word_boundary,
+};
+use crate::tui::files_picker::{build_prompt_blocks, handle_file_popup_key, run_inline_shell};
 
 const SCROLL_STEP: u16 = 6;
 
@@ -18,7 +23,9 @@ impl AppState {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
-        if key.code == KeyCode::PageUp || (ctrl && key.code == KeyCode::Char('u')) {
+        if key.code == KeyCode::PageUp
+            || (ctrl && key.code == KeyCode::Char('u') && self.input.is_empty())
+        {
             self.scroll_lines(true, SCROLL_STEP);
             return UiAction::None;
         }
@@ -35,9 +42,34 @@ impl AppState {
             self.toggle_thinking();
             return UiAction::None;
         }
+        if ctrl && key.code == KeyCode::Char('o') {
+            self.toggle_tools();
+            return UiAction::None;
+        }
+        if ctrl && key.code == KeyCode::Char('y') {
+            return self.copy_last_response(false);
+        }
         if ctrl && key.code == KeyCode::Char('p') {
             self.open_command_palette();
             return UiAction::None;
+        }
+        if alt {
+            match key.code {
+                KeyCode::Char('m') => return self.cycle_permission_mode(),
+                KeyCode::Char('t') => return UiAction::NewTab,
+                KeyCode::Char('w') => return UiAction::CloseTab,
+                KeyCode::Char('r') => {
+                    let i = self.tab_badges.iter().position(|b| b.active).unwrap_or(0);
+                    self.open_rename_tab_modal(i);
+                    return UiAction::None;
+                }
+                KeyCode::Char(']') => return UiAction::NextTab,
+                KeyCode::Char('[') => return UiAction::PrevTab,
+                KeyCode::Char(c @ '1'..='9') => {
+                    return UiAction::SwitchTab((c as u8 - b'1') as usize);
+                }
+                _ => {}
+            }
         }
         if key.code == KeyCode::BackTab {
             return self.cycle_reasoning();
@@ -67,8 +99,34 @@ impl AppState {
         if let Some(action) = self.handle_command_popup_key(key.code) {
             return action;
         }
+        if let Some(action) = handle_file_popup_key(self, key.code) {
+            return action;
+        }
 
         self.handle_composer_key(key.code, ctrl, alt, shift)
+    }
+
+    pub(crate) fn copy_last_response(&mut self, code_only: bool) -> UiAction {
+        match self.last_assistant_text(code_only) {
+            Some(text) => {
+                let label = if code_only {
+                    "Copied last code block"
+                } else {
+                    "Copied last response"
+                };
+                self.set_toast(label);
+                UiAction::Copy(text)
+            }
+            None => {
+                let msg = if code_only {
+                    "No code block found in last response"
+                } else {
+                    "No assistant response to copy yet"
+                };
+                self.set_toast(msg);
+                UiAction::None
+            }
+        }
     }
 
     fn handle_command_popup_key(&mut self, code: KeyCode) -> Option<UiAction> {
@@ -114,12 +172,28 @@ impl AppState {
                 self.last_run_cancelled = true;
                 UiAction::Send(UserCommand::Cancel)
             }
-            KeyCode::Up if !self.input.contains('\n') => {
-                self.cycle_history(true);
+            KeyCode::Up => {
+                if let Some(next) = move_cursor_vertical(&self.input, self.cursor, true) {
+                    self.cursor = next;
+                } else {
+                    self.cycle_history(true);
+                }
                 UiAction::None
             }
-            KeyCode::Down if !self.input.contains('\n') => {
-                self.cycle_history(false);
+            KeyCode::Down => {
+                if let Some(next) = move_cursor_vertical(&self.input, self.cursor, false) {
+                    self.cursor = next;
+                } else {
+                    self.cycle_history(false);
+                }
+                UiAction::None
+            }
+            KeyCode::Left if alt || ctrl => {
+                self.cursor = prev_word_boundary(&self.input, self.cursor);
+                UiAction::None
+            }
+            KeyCode::Right if alt || ctrl => {
+                self.cursor = next_word_boundary(&self.input, self.cursor);
                 UiAction::None
             }
             KeyCode::Left => {
@@ -146,8 +220,15 @@ impl AppState {
                 self.cursor = self.input.len();
                 UiAction::None
             }
+            KeyCode::Char('u') if ctrl => {
+                self.input.drain(..self.cursor);
+                self.cursor = 0;
+                UiAction::None
+            }
             KeyCode::Char('w') if ctrl => {
-                self.delete_prev_word();
+                let idx = prev_word_boundary(&self.input, self.cursor);
+                self.input.drain(idx..self.cursor);
+                self.cursor = idx;
                 UiAction::None
             }
             KeyCode::Char('k') if ctrl => {
@@ -185,6 +266,12 @@ impl AppState {
             KeyCode::Char('y' | 'Y') if !ctrl && !alt => {
                 self.pending_approval.take().map_or(UiAction::None, |a| {
                     UiAction::Send(UserCommand::Approve { tool_use_id: a.id })
+                })
+            }
+            KeyCode::Char('a' | 'A') if !ctrl && !alt => {
+                self.pending_approval.take().map_or(UiAction::None, |a| {
+                    self.set_toast(format!("Allowed `{}` for this session", a.name));
+                    UiAction::Send(UserCommand::ApproveSession { tool_use_id: a.id })
                 })
             }
             KeyCode::Char('n' | 'N') if !ctrl && !alt => {
@@ -230,6 +317,11 @@ impl AppState {
         if raw.starts_with('/') {
             return execute_slash_command(self, &raw);
         }
+        if let Some(shell_cmd) = raw.strip_prefix('!') {
+            let output = run_inline_shell(&self.workspace_root, shell_cmd);
+            self.feed.push(FeedItem::System(output));
+            return UiAction::None;
+        }
 
         if self.is_busy() {
             self.queue.push_back(raw);
@@ -244,107 +336,11 @@ impl AppState {
         self.auto_scroll = true;
         self.run_started_at = Some(Instant::now());
         self.last_run_cancelled = false;
-        UiAction::Send(UserCommand::Prompt(raw))
-    }
-
-    fn set_input(&mut self, text: String) {
-        self.cursor = text.len();
-        self.input = text;
-        self.history_idx = None;
-        self.cmd_selected = 0;
-    }
-
-    fn clear_input(&mut self) {
-        self.input.clear();
-        self.cursor = 0;
-        self.history_idx = None;
-        self.cmd_selected = 0;
-    }
-
-    fn insert_char(&mut self, ch: char) {
-        self.input.insert(self.cursor, ch);
-        self.cursor += ch.len_utf8();
-        self.history_idx = None;
-        self.cmd_selected = 0;
-    }
-
-    fn delete_char_before(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        let prev = prev_char_boundary(&self.input, self.cursor);
-        self.input.drain(prev..self.cursor);
-        self.cursor = prev;
-        self.history_idx = None;
-        self.cmd_selected = 0;
-    }
-
-    fn delete_char_at(&mut self) {
-        if self.cursor >= self.input.len() {
-            return;
-        }
-        let next = next_char_boundary(&self.input, self.cursor);
-        self.input.drain(self.cursor..next);
-        self.history_idx = None;
-    }
-
-    fn delete_prev_word(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        let mut idx = self.cursor;
-        while idx > 0 {
-            let prev = prev_char_boundary(&self.input, idx);
-            if !self.input[prev..idx].chars().all(char::is_whitespace) {
-                break;
-            }
-            idx = prev;
-        }
-        while idx > 0 {
-            let prev = prev_char_boundary(&self.input, idx);
-            if self.input[prev..idx].chars().all(char::is_whitespace) {
-                break;
-            }
-            idx = prev;
-        }
-        self.input.drain(idx..self.cursor);
-        self.cursor = idx;
-    }
-
-    fn cycle_history(&mut self, up: bool) {
-        if up {
-            if self.history.is_empty() {
-                return;
-            }
-            let next = self
-                .history_idx
-                .map_or(self.history.len() - 1, |i| i.saturating_sub(1));
-            self.history_idx = Some(next);
-            self.input = self.history[next].clone();
-            self.cursor = self.input.len();
-        } else if let Some(idx) = self.history_idx {
-            if idx + 1 < self.history.len() {
-                self.history_idx = Some(idx + 1);
-                self.input = self.history[idx + 1].clone();
-                self.cursor = self.input.len();
-            } else {
-                self.clear_input();
-            }
+        let blocks = build_prompt_blocks(&self.workspace_root, &raw);
+        if blocks.len() > 1 {
+            UiAction::Send(UserCommand::PromptWithBlocks(blocks))
+        } else {
+            UiAction::Send(UserCommand::Prompt(raw))
         }
     }
-}
-
-fn prev_char_boundary(s: &str, idx: usize) -> usize {
-    s[..idx.min(s.len())]
-        .char_indices()
-        .next_back()
-        .map_or(0, |(i, _)| i)
-}
-
-fn next_char_boundary(s: &str, idx: usize) -> usize {
-    let clamped = idx.min(s.len());
-    s[clamped..]
-        .chars()
-        .next()
-        .map_or(s.len(), |ch| clamped + ch.len_utf8())
 }

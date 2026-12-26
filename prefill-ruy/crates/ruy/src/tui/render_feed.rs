@@ -1,20 +1,21 @@
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
 use crate::tui::app::{AppState, FeedItem};
 use crate::tui::markdown::render_markdown;
-use crate::tui::theme::{
-    ACCENT_AMBER, ACCENT_CYAN, ACCENT_MINT, ACCENT_ROSE, ACCENT_VIOLET, BG_CANVAS, BG_CARD,
-    BG_PILL, BOLD_PRIMARY, BORDER_DIM, DIM_STYLE, PROMPT_STYLE, SECONDARY_STYLE, TEXT_PRIMARY,
-    THINK_STYLE, format_duration, keycap, pixel_logo_lines, pixel_spinner, pixel_wave,
-    streaming_cursor,
+use crate::tui::render_feed_helpers::{
+    count_word_wrapped_lines, render_scrollbar, render_welcome, truncate_chars,
 };
+use crate::tui::theme::{active_theme, format_duration, pixel_spinner, streaming_cursor};
 
-/// Renders either the Prefill pixel splash screen or the scrollable conversation feed.
+const COMPACT_TOOL_MIN_RUN: usize = 3;
+
+/// Renders either the quiet welcome screen or the scrollable conversation feed.
 pub fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let t = active_theme();
     if app.feed.is_empty() && app.streaming_text.is_empty() && app.streaming_thinking.is_empty() {
         app.max_scroll.set(0);
         render_welcome(frame, area, app);
@@ -23,17 +24,16 @@ pub fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
 
     let content_w = area.width.saturating_sub(2).max(1);
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for item in &app.feed {
-        push_feed_item(&mut lines, item, app, content_w as usize);
-    }
+    push_feed_items(&mut lines, app, content_w as usize);
 
     if !app.streaming_thinking.is_empty() {
         push_streaming_thinking(&mut lines, app);
     }
 
+    let md_width = content_w.saturating_sub(2).max(16) as usize;
     if !app.streaming_text.is_empty() {
         lines.push(Line::default());
-        let mut md = render_markdown(&app.streaming_text);
+        let mut md = render_markdown(&app.streaming_text, md_width);
         let cursor = streaming_cursor(app.tick);
         if let Some(last) = md.last_mut() {
             last.spans.push(cursor);
@@ -46,15 +46,16 @@ pub fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
         }
     } else if app.is_busy() && app.streaming_thinking.is_empty() {
         lines.push(Line::default());
-        let mut spans = vec![Span::raw("  ")];
-        spans.extend(pixel_wave(app.tick, 8));
-        spans.push(Span::styled("  working", DIM_STYLE));
-        lines.push(Line::from(spans));
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(pixel_spinner(app.tick), Style::new().fg(t.status_warn)),
+            Span::styled(" working…", t.dim_style()),
+        ]));
     }
 
     lines.push(Line::default());
 
-    let total_rows = estimate_wrapped_lines(&lines, content_w as usize);
+    let total_rows = count_word_wrapped_lines(&lines, content_w as usize);
     let max_scroll = total_rows.saturating_sub(area.height);
     app.max_scroll.set(max_scroll);
 
@@ -66,7 +67,7 @@ pub fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
 
     let feed_area = Rect::new(area.x, area.y, content_w, area.height);
     let widget = Paragraph::new(lines)
-        .style(Style::new().bg(BG_CANVAS))
+        .style(Style::new().bg(t.bg_canvas))
         .wrap(Wrap { trim: false })
         .scroll((scroll_y, 0));
     frame.render_widget(widget, feed_area);
@@ -82,78 +83,82 @@ pub fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     }
 }
 
-fn render_scrollbar(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    scroll_y: u16,
-    max_scroll: u16,
-    total_rows: u16,
-) {
-    let h = area.height as usize;
-    if h == 0 || max_scroll == 0 {
-        return;
-    }
-    let thumb_h = ((h * h) / (total_rows.max(1) as usize)).clamp(1, h);
-    let track_span = h.saturating_sub(thumb_h);
-    let thumb_top = if track_span == 0 {
-        0
-    } else {
-        ((scroll_y as usize) * track_span) / (max_scroll as usize)
-    };
-    let lines: Vec<Line<'static>> = (0..h)
-        .map(|row| {
-            if row >= thumb_top && row < thumb_top + thumb_h {
-                Line::from(Span::styled("┃", Style::new().fg(ACCENT_CYAN)))
-            } else {
-                Line::from(Span::styled("│", Style::new().fg(Color::Rgb(28, 33, 44))))
+fn push_feed_items(lines: &mut Vec<Line<'static>>, app: &AppState, content_w: usize) {
+    let mut i = 0;
+    while i < app.feed.len() {
+        if !app.show_all_tools && is_compactable_tool(&app.feed[i]) {
+            let start = i;
+            while i < app.feed.len() && is_compactable_tool(&app.feed[i]) {
+                i += 1;
             }
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(lines), area);
+            if i - start >= COMPACT_TOOL_MIN_RUN {
+                push_compact_tool_group(lines, &app.feed[start..i]);
+                continue;
+            }
+            for item in &app.feed[start..i] {
+                push_feed_item(lines, item, app, content_w);
+            }
+            continue;
+        }
+        push_feed_item(lines, &app.feed[i], app, content_w);
+        i += 1;
+    }
 }
 
-fn render_welcome(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
-    let mut lines = Vec::new();
-    let content_height: u16 = 13;
-    let top_pad = area.height.saturating_sub(content_height) / 2;
-    for _ in 0..top_pad {
-        lines.push(Line::default());
+fn is_compactable_tool(item: &FeedItem) -> bool {
+    matches!(
+        item,
+        FeedItem::Tool {
+            done: true,
+            is_error: false,
+            ..
+        }
+    )
+}
+
+fn push_compact_tool_group(lines: &mut Vec<Line<'static>>, items: &[FeedItem]) {
+    let t = active_theme();
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    let mut total_ms: u64 = 0;
+    for item in items {
+        if let FeedItem::Tool {
+            name, duration_ms, ..
+        } = item
+        {
+            total_ms = total_ms.saturating_add(duration_ms.unwrap_or(0));
+            if let Some((_, c)) = counts.iter_mut().find(|(n, _)| *n == name.as_str()) {
+                *c += 1;
+            } else {
+                counts.push((name.as_str(), 1));
+            }
+        }
     }
+    let summary = counts
+        .iter()
+        .map(|(name, n)| {
+            if *n > 1 {
+                format!("{name} ×{n}")
+            } else {
+                (*name).to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
 
-    lines.extend(pixel_logo_lines(app.tick));
-    lines.push(Line::default());
-
-    lines.push(Line::from(pixel_wave(app.tick, 10)));
-
-    lines.push(Line::from(vec![
-        Span::styled(
-            format!(" {}/{} ", app.provider, app.model),
-            Style::new().fg(ACCENT_CYAN).bg(BG_PILL),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            format!(" {} ", app.workspace_name),
-            Style::new().fg(TEXT_PRIMARY).bg(BG_PILL),
-        ),
-    ]));
-    lines.push(Line::default());
-
-    let mut row1 = Vec::new();
-    row1.extend(keycap("^P", "palette"));
-    row1.extend(keycap("Enter", "send / queue"));
-    row1.extend(keycap("Alt+S", "steer"));
-    lines.push(Line::from(row1));
-
-    let mut row2 = Vec::new();
-    row2.extend(keycap("/provider", "switch"));
-    row2.extend(keycap("/model", "model"));
-    row2.extend(keycap("/key", "API key"));
-    lines.push(Line::from(row2));
-
-    let widget = Paragraph::new(lines)
-        .style(Style::new().bg(BG_CANVAS))
-        .alignment(Alignment::Center);
-    frame.render_widget(widget, area);
+    let mut spans = vec![
+        Span::styled("  │ ", Style::new().fg(t.border_dim)),
+        Span::styled("✓ ", Style::new().fg(t.status_ok)),
+        Span::styled(format!("{} tools", items.len()), t.secondary_style()),
+        Span::styled(format!("  ({summary})"), t.dim_style()),
+    ];
+    if total_ms > 0 {
+        spans.push(Span::styled(
+            format!("  {}", format_duration(total_ms)),
+            t.dim_style(),
+        ));
+    }
+    spans.push(Span::styled("  (^O)", t.dim_style()));
+    lines.push(Line::from(spans));
 }
 
 fn push_feed_item(
@@ -162,6 +167,7 @@ fn push_feed_item(
     app: &AppState,
     content_w: usize,
 ) {
+    let t = active_theme();
     match item {
         FeedItem::User(text) => {
             lines.push(Line::default());
@@ -170,10 +176,13 @@ fn push_feed_item(
                 let used = 4 + part.chars().count();
                 let pad = content_w.saturating_sub(used);
                 lines.push(Line::from(vec![
-                    Span::styled("┃ ", Style::new().fg(ACCENT_CYAN).bg(BG_CARD)),
-                    Span::styled(prefix, PROMPT_STYLE.bg(BG_CARD)),
-                    Span::styled(part.to_string(), BOLD_PRIMARY.bg(BG_CARD)),
-                    Span::styled(" ".repeat(pad), Style::new().bg(BG_CARD)),
+                    Span::styled("│ ", Style::new().fg(t.border_active).bg(t.bg_card)),
+                    Span::styled(prefix, t.prompt_style().bg(t.bg_card)),
+                    Span::styled(
+                        part.to_string(),
+                        Style::new().fg(t.text_primary).bg(t.bg_card),
+                    ),
+                    Span::styled(" ".repeat(pad), Style::new().bg(t.bg_card)),
                 ]));
             }
         }
@@ -181,39 +190,37 @@ fn push_feed_item(
             let used = 12 + text.chars().count();
             let pad = content_w.saturating_sub(used);
             lines.push(Line::from(vec![
-                Span::styled("┃ ", Style::new().fg(ACCENT_VIOLET).bg(BG_CARD)),
-                Span::styled(
-                    " ↳ steer ",
-                    Style::new()
-                        .fg(ACCENT_VIOLET)
-                        .bg(BG_PILL)
-                        .add_modifier(Modifier::BOLD),
-                ),
+                Span::styled("│ ", Style::new().fg(t.border_steer).bg(t.bg_card)),
+                Span::styled(" ↳ steer ", Style::new().fg(t.text_primary).bg(t.bg_pill)),
                 Span::styled(
                     format!(" {text}"),
-                    Style::new().fg(TEXT_PRIMARY).bg(BG_CARD),
+                    Style::new().fg(t.text_primary).bg(t.bg_card),
                 ),
-                Span::styled(" ".repeat(pad), Style::new().bg(BG_CARD)),
+                Span::styled(" ".repeat(pad), Style::new().bg(t.bg_card)),
             ]));
         }
         FeedItem::Assistant(text) => {
             lines.push(Line::default());
-            for mut line in render_markdown(text) {
+            let md_width = content_w.saturating_sub(2).max(16);
+            for mut line in render_markdown(text, md_width) {
                 line.spans.insert(0, Span::raw("  "));
                 lines.push(line);
             }
         }
         FeedItem::Thinking(text) => {
             if app.show_thinking {
-                lines.push(Line::from(Span::styled("  ▾ thought", THINK_STYLE)));
+                lines.push(Line::from(Span::styled("  ⌄ thought", t.think_style())));
                 for part in text.lines() {
-                    lines.push(Line::from(Span::styled(format!("  ┊ {part}"), THINK_STYLE)));
+                    lines.push(Line::from(Span::styled(
+                        format!("  ┊ {part}"),
+                        t.think_style(),
+                    )));
                 }
             } else {
                 let chars = text.chars().count();
                 lines.push(Line::from(vec![
-                    Span::styled("  ▸ thought", Style::new().fg(ACCENT_VIOLET)),
-                    Span::styled(format!(" · {chars} chars  (^T)"), DIM_STYLE),
+                    Span::styled("  › thought", t.dim_style()),
+                    Span::styled(format!(" · {chars} chars  (^T)"), t.dim_style()),
                 ]));
             }
         }
@@ -227,26 +234,31 @@ fn push_feed_item(
             ..
         } => {
             let (badge, color) = if !done {
-                (pixel_spinner(app.tick), ACCENT_AMBER)
+                (pixel_spinner(app.tick), t.status_warn)
             } else if *is_error {
-                ("✗", ACCENT_ROSE)
+                ("✗", t.status_err)
             } else {
-                ("✓", ACCENT_MINT)
+                ("✓", t.status_ok)
             };
-            let mut spans = vec![
-                Span::styled("  │ ", Style::new().fg(BORDER_DIM)),
-                Span::styled(format!("{badge} "), Style::new().fg(color)),
-                Span::styled(name.clone(), BOLD_PRIMARY),
-            ];
-            if !preview.is_empty() {
-                spans.push(Span::styled(format!("  {preview}"), SECONDARY_STYLE));
-            }
             let elapsed =
                 duration_ms.or_else(|| started_at.map(|s| s.elapsed().as_millis() as u64));
+            let mut spans = vec![
+                Span::styled("  │ ", Style::new().fg(t.border_dim)),
+                Span::styled(format!("{badge} "), Style::new().fg(color)),
+                Span::styled(name.clone(), Style::new().fg(t.text_primary)),
+            ];
+            if !preview.is_empty() {
+                let dur_len = elapsed.map_or(0, |ms| format_duration(ms).len() + 2);
+                let budget = content_w.saturating_sub(6 + name.len() + 2 + dur_len);
+                let clipped = truncate_chars(preview, budget);
+                if !clipped.is_empty() {
+                    spans.push(Span::styled(format!("  {clipped}"), t.secondary_style()));
+                }
+            }
             if let Some(ms) = elapsed {
                 spans.push(Span::styled(
                     format!("  {}", format_duration(ms)),
-                    DIM_STYLE,
+                    t.dim_style(),
                 ));
             }
             lines.push(Line::from(spans));
@@ -254,8 +266,8 @@ fn push_feed_item(
         FeedItem::System(msg) => {
             for part in msg.lines() {
                 lines.push(Line::from(vec![
-                    Span::styled("  ▪ ", Style::new().fg(ACCENT_AMBER)),
-                    Span::styled(part.to_string(), SECONDARY_STYLE),
+                    Span::styled("  · ", t.dim_style()),
+                    Span::styled(part.to_string(), t.secondary_style()),
                 ]));
             }
         }
@@ -263,31 +275,24 @@ fn push_feed_item(
 }
 
 fn push_streaming_thinking(lines: &mut Vec<Line<'static>>, app: &AppState) {
+    let t = active_theme();
     let spin = pixel_spinner(app.tick);
     if app.show_thinking {
         lines.push(Line::from(Span::styled(
             format!("  {spin} thinking…"),
-            Style::new().fg(ACCENT_VIOLET),
+            t.secondary_style(),
         )));
         for part in app.streaming_thinking.lines() {
-            lines.push(Line::from(Span::styled(format!("  ┊ {part}"), THINK_STYLE)));
+            lines.push(Line::from(Span::styled(
+                format!("  ┊ {part}"),
+                t.think_style(),
+            )));
         }
     } else {
         let chars = app.streaming_thinking.chars().count();
         lines.push(Line::from(vec![
-            Span::styled(
-                format!("  {spin} thinking…"),
-                Style::new().fg(ACCENT_VIOLET),
-            ),
-            Span::styled(format!(" ({chars} chars · ^T)"), DIM_STYLE),
+            Span::styled(format!("  {spin} thinking…"), t.secondary_style()),
+            Span::styled(format!(" ({chars} chars · ^T)"), t.dim_style()),
         ]));
     }
-}
-
-fn estimate_wrapped_lines(lines: &[Line<'_>], width: usize) -> u16 {
-    let total = lines.iter().fold(0usize, |acc, l| {
-        let len = l.width();
-        acc.saturating_add(if len == 0 { 1 } else { len.div_ceil(width) })
-    });
-    u16::try_from(total).unwrap_or(u16::MAX)
 }

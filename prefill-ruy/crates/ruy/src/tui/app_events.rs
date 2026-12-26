@@ -38,6 +38,13 @@ impl AppState {
                     duration_ms: None,
                 });
             }
+            AgentEvent::ToolOutputDelta { id, chunk } => {
+                if let Some(line) = chunk.lines().rev().find(|l| !l.trim().is_empty())
+                    && let Some(FeedItem::Tool { preview, .. }) = self.find_tool_mut(&id)
+                {
+                    *preview = first_line_preview(line, MAX_TOOL_PREVIEW_CHARS);
+                }
+            }
             AgentEvent::ApprovalRequired {
                 id,
                 name,
@@ -60,6 +67,15 @@ impl AppState {
             } => {
                 self.feed.push(FeedItem::System(format!(
                     "context compacted: {before_tokens} → {after_tokens} tok"
+                )));
+            }
+            AgentEvent::Rewound {
+                steps,
+                files_restored,
+                files_removed,
+            } => {
+                self.feed.push(FeedItem::System(format!(
+                    "rewound {steps} turn(s): restored {files_restored} file(s), removed {files_removed} created file(s)"
                 )));
             }
             AgentEvent::SteerApplied(msg) => {

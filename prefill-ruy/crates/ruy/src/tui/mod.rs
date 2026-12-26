@@ -1,22 +1,39 @@
 mod app;
 mod app_events;
+mod clipboard;
 mod commands;
+mod commands_extra;
+mod composer;
+mod files_picker;
 mod input;
 mod markdown;
+mod markdown_table;
+mod math;
+mod mouse;
+mod palettes;
+mod palettes_light;
+mod pickers;
 mod render;
+mod render_chrome;
 mod render_feed;
+mod render_feed_helpers;
 mod render_modal;
+mod render_modal_extra;
 mod render_panels;
 mod setup;
 mod setup_filters;
+mod syntax;
+mod tab_state;
+mod tabs;
 mod theme;
 
 use std::io;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyEventKind, MouseEventKind,
+    Event, KeyEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -24,26 +41,29 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
 use crate::cli::CliArgs;
 use crate::config::Config;
 use crate::config_store::load_env_map;
 use crate::engine::permissions::PermissionMode;
-use crate::engine::state::{AgentEvent, UserCommand};
-use crate::engine::{AgentEngine, EngineConfig};
+use crate::engine::state::UserCommand;
 use crate::error::RuyError;
-use crate::provider::Provider;
-use crate::session::{SessionRecord, SessionStore};
-use crate::tools::ToolRunner;
-use crate::tools::sandbox::WorkspaceRoot;
-use crate::tools::web::WebSearchConfig;
+use crate::session::{latest_session_path, resolve_resume_path};
+use crate::skills::SkillRegistry;
 use crate::tui::app::{AppState, FeedItem, UiAction};
+use crate::tui::clipboard::copy_osc52;
+use crate::tui::files_picker::index_workspace_files;
+use crate::tui::tabs::{TabManager, TabSpawnSpec};
 
-const POLL_INTERVAL: Duration = Duration::from_millis(33);
+const BUSY_POLL_INTERVAL: Duration = Duration::from_millis(80);
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// RAII guard that always restores raw mode, mouse capture, paste mode, and alternate screen.
+/// RAII guard that always restores raw mode, paste mode, and alternate screen.
+/// Mouse capture is intentionally NOT enabled so native terminal click-and-drag
+/// text selection and copy (Cmd+C / Ctrl+Shift+C) work out of the box.
 struct TerminalGuard;
 
 impl TerminalGuard {
@@ -53,8 +73,8 @@ impl TerminalGuard {
         if let Err(err) = execute!(
             io::stdout(),
             EnterAlternateScreen,
-            EnableMouseCapture,
-            EnableBracketedPaste
+            EnableBracketedPaste,
+            EnableMouseCapture
         ) {
             let _ = disable_raw_mode();
             return Err(RuyError::Config(format!(
@@ -69,16 +89,15 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = execute!(
             io::stdout(),
-            DisableBracketedPaste,
             DisableMouseCapture,
+            DisableBracketedPaste,
             LeaveAlternateScreen
         );
         let _ = disable_raw_mode();
     }
 }
 
-/// Launches the full-screen interactive TUI wired to `AgentEngine::run_loop`.
-/// When `config` is `None`, opens directly in the interactive provider/key setup modal.
+/// Launches the full-screen multi-tab interactive TUI.
 pub fn run_tui(args: &CliArgs, config: Option<&Config>) -> Result<u8, RuyError> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -93,108 +112,166 @@ pub fn run_tui(args: &CliArgs, config: Option<&Config>) -> Result<u8, RuyError> 
         .unwrap_or("workspace")
         .to_string();
 
-    let ws = WorkspaceRoot::new(&cwd).map_err(RuyError::Config)?;
-    let web_cfg = WebSearchConfig::from_env_map(&load_env_map());
-    let web_name = web_cfg.as_ref().map(|w| w.provider_name.clone());
-    let tools = ToolRunner::new(ws).with_web_search(web_cfg);
-    let provider = config.map(Provider::from_config).transpose()?;
-    let engine_config = EngineConfig {
-        max_turns: u32::try_from(args.max_turns).unwrap_or(u32::MAX),
-        reasoning: args.reasoning,
-        permission_mode: PermissionMode::Interactive,
-        ..EngineConfig::default()
-    };
-    let mut engine = AgentEngine::with_optional_provider(provider, tools, &cwd, engine_config);
-
-    let (provider_name, model_name) = match config {
-        Some(cfg) => (cfg.provider_name.clone(), cfg.model.clone()),
-        None => ("unconfigured".to_string(), "select-model".to_string()),
-    };
-
-    if let Some(session_path) = &args.session {
-        let store = SessionStore::open(session_path).map_err(RuyError::Config)?;
-        store
-            .append(&SessionRecord::Header {
-                version: 2,
-                model: model_name.clone(),
-                workspace: cwd.display().to_string(),
-            })
-            .map_err(RuyError::Config)?;
-        engine = engine.with_session(store);
+    let env_map = load_env_map();
+    if let Some(saved_theme) = env_map.get("RUY_THEME") {
+        let _ = theme::set_theme_by_name(saved_theme);
     }
+    let sandbox_bash = args.sandbox || std::env::var("RUY_SANDBOX").as_deref() == Ok("1");
+    let permission_mode = match &args.permission_mode {
+        Some(raw) => PermissionMode::parse(raw)?,
+        None => PermissionMode::Interactive,
+    };
+    let skills = if args.no_instructions {
+        SkillRegistry::default()
+    } else {
+        SkillRegistry::discover(&cwd)
+    };
+    let resume_path = if let Some(target) = &args.resume {
+        Some(resolve_resume_path(target).map_err(RuyError::Config)?)
+    } else if args.continue_session {
+        latest_session_path()
+    } else {
+        None
+    };
 
-    let (cmd_tx, cmd_rx) = mpsc::channel::<UserCommand>(32);
-    let (event_tx, mut event_rx) = mpsc::channel::<AgentEvent>(256);
-    let engine_task = runtime.spawn(async move {
-        engine.run_loop(cmd_rx, event_tx).await;
-    });
+    let spec = TabSpawnSpec {
+        args: args.clone(),
+        config: config.cloned(),
+        workspace_files: index_workspace_files(&cwd),
+        cwd,
+        workspace_name,
+        env_map,
+        skills,
+        permission_mode,
+        sandbox_bash,
+    };
+    let mut tabs = TabManager::new(spec);
+    let explicit_session = args.session.as_ref().map(PathBuf::from);
+    tabs.restore_or_init(&runtime, resume_path, explicit_session)?;
 
-    let mut app = AppState::new(provider_name, model_name, workspace_name, args.reasoning);
-    app.web_provider = web_name;
-    if config.is_none() {
-        app.configured = false;
-        app.open_provider_modal();
-        app.set_toast("No API key found · select a provider to get started");
-    }
-
-    let loop_result = run_event_loop(&mut app, &cmd_tx, &mut event_rx);
-
-    drop(cmd_tx);
-    engine_task.abort();
+    let loop_result = run_event_loop(&mut tabs, &runtime);
+    tabs.shutdown_all();
     runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
 
     loop_result?;
     Ok(0)
 }
 
-fn run_event_loop(
-    app: &mut AppState,
-    cmd_tx: &mpsc::Sender<UserCommand>,
-    event_rx: &mut mpsc::Receiver<AgentEvent>,
-) -> Result<(), RuyError> {
+fn run_event_loop(tabs: &mut TabManager, runtime: &Runtime) -> Result<(), RuyError> {
     let _guard = TerminalGuard::new()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)
         .map_err(|err| RuyError::Config(format!("failed to initialize terminal: {err}")))?;
+    let mut dirty = true;
 
     loop {
-        while let Ok(ev) = event_rx.try_recv() {
-            app.handle_agent_event(ev);
+        if tabs.poll_all() {
+            dirty = true;
         }
 
-        if let Some(cmd) = app.pop_next_queued() {
-            send_cmd(app, cmd_tx, cmd);
+        if dirty || tabs.any_busy() {
+            if tabs.active_tab().app.needs_clear {
+                let _ = terminal.clear();
+                tabs.active_tab_mut().app.needs_clear = false;
+            }
+            let active = tabs.active_tab();
+            terminal
+                .draw(|frame| render::draw(frame, &active.app))
+                .map_err(|err| RuyError::Config(format!("terminal draw failed: {err}")))?;
+            dirty = false;
         }
 
-        terminal
-            .draw(|frame| render::draw(frame, app))
-            .map_err(|err| RuyError::Config(format!("terminal draw failed: {err}")))?;
-
-        let ready = event::poll(POLL_INTERVAL)
+        let poll_timeout = if tabs.any_busy() {
+            BUSY_POLL_INTERVAL
+        } else {
+            IDLE_POLL_INTERVAL
+        };
+        let ready = event::poll(poll_timeout)
             .map_err(|err| RuyError::Config(format!("terminal event poll failed: {err}")))?;
         if ready {
             let ev = event::read()
                 .map_err(|err| RuyError::Config(format!("terminal event read failed: {err}")))?;
             match ev {
-                Event::Key(key) if key.kind == KeyEventKind::Press => match app.handle_key(key) {
-                    UiAction::None => {}
-                    UiAction::Send(cmd) => send_cmd(app, cmd_tx, cmd),
-                    UiAction::Quit => break,
-                },
-                Event::Mouse(mouse) => match mouse.kind {
-                    MouseEventKind::ScrollUp => app.handle_mouse_scroll(true),
-                    MouseEventKind::ScrollDown => app.handle_mouse_scroll(false),
-                    _ => {}
-                },
-                Event::Paste(text) => app.paste_text(&text),
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    dirty = true;
+                    let action = tabs.active_tab_mut().app.handle_key(key);
+                    if dispatch_ui_action(tabs, runtime, action) {
+                        break;
+                    }
+                }
+                Event::Mouse(mouse) => {
+                    let action = tabs.active_tab_mut().app.handle_mouse(mouse);
+                    dirty = true;
+                    if dispatch_ui_action(tabs, runtime, action) {
+                        break;
+                    }
+                }
+                Event::Paste(text) => {
+                    tabs.active_tab_mut().app.paste_text(&text);
+                    dirty = true;
+                }
+                Event::Resize(_, _) => {
+                    dirty = true;
+                }
                 _ => {}
             }
         }
 
-        app.advance_tick();
+        if tabs.active_tab_mut().app.advance_tick() {
+            dirty = true;
+        }
     }
 
     Ok(())
+}
+
+fn dispatch_ui_action(tabs: &mut TabManager, runtime: &Runtime, action: UiAction) -> bool {
+    match action {
+        UiAction::None => {}
+        UiAction::Send(cmd) => {
+            let mut should_save = false;
+            {
+                let tab = tabs.active_tab_mut();
+                match &cmd {
+                    UserCommand::LoadSession { path, .. } => {
+                        tab.custom_title = false;
+                        tab.session_path = Some(path.clone());
+                        should_save = true;
+                    }
+                    UserCommand::SetPermissionMode(_) | UserCommand::SetReasoning(_) => {
+                        should_save = true;
+                    }
+                    _ => {}
+                }
+                send_cmd(&mut tab.app, &tab.cmd_tx, cmd);
+            }
+            if should_save {
+                tabs.save_state();
+            }
+        }
+        UiAction::Copy(text) => {
+            if let Err(err) = copy_osc52(&text) {
+                tabs.active_tab_mut()
+                    .app
+                    .set_toast(format!("Copy failed: {err}"));
+            }
+        }
+        UiAction::NewTab => {
+            if let Err(err) = tabs.spawn_tab(runtime, None, None) {
+                tabs.active_tab_mut()
+                    .app
+                    .set_toast(format!("New tab failed: {err}"));
+            }
+        }
+        UiAction::CloseTab => return tabs.close_active(),
+        UiAction::CloseTabAt(idx) => return tabs.close_at(idx),
+        UiAction::RenameTab(idx, title) => tabs.rename_tab(idx, title),
+        UiAction::SwitchTab(idx) => tabs.switch_to(idx),
+        UiAction::NextTab => tabs.next_tab(),
+        UiAction::PrevTab => tabs.prev_tab(),
+        UiAction::Quit => return true,
+    }
+    false
 }
 
 fn send_cmd(app: &mut AppState, cmd_tx: &mpsc::Sender<UserCommand>, cmd: UserCommand) {

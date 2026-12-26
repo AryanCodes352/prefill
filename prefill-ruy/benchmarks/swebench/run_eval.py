@@ -167,6 +167,7 @@ def build_harness_command(
             "opencode-go",
             "--model",
             model,
+            "--no-instructions",
             "--prompt",
             prompt,
             "--json",

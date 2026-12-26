@@ -1,152 +1,80 @@
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Prefill pixelated dark palette inspired by OpenCode's crisp visual hierarchy.
-pub const BG_CANVAS: Color = Color::Rgb(12, 14, 19);
-pub const BG_SURFACE: Color = Color::Rgb(20, 23, 31);
-pub const BG_CARD: Color = Color::Rgb(17, 20, 27);
-pub const BG_PILL: Color = Color::Rgb(30, 35, 48);
-pub const BG_CODE: Color = Color::Rgb(16, 19, 26);
-pub const BG_SELECT: Color = Color::Rgb(34, 42, 58);
+use ratatui::style::Style;
+use ratatui::text::Span;
 
-pub const BORDER_DIM: Color = Color::Rgb(42, 49, 64);
-pub const BORDER_ACTIVE: Color = Color::Rgb(86, 211, 224);
-pub const BORDER_BUSY: Color = Color::Rgb(255, 176, 72);
-pub const BORDER_STEER: Color = Color::Rgb(192, 132, 252);
+pub use crate::tui::palettes::{DARK_THEMES, Theme};
+use crate::tui::palettes_light::LIGHT_THEMES;
 
-pub const ACCENT_AMBER: Color = Color::Rgb(255, 176, 72);
-pub const ACCENT_CYAN: Color = Color::Rgb(86, 211, 224);
-pub const ACCENT_MINT: Color = Color::Rgb(110, 231, 160);
-pub const ACCENT_ROSE: Color = Color::Rgb(255, 107, 129);
-pub const ACCENT_VIOLET: Color = Color::Rgb(192, 132, 252);
+static ACTIVE_THEME_IDX: AtomicUsize = AtomicUsize::new(0);
 
-pub const TEXT_PRIMARY: Color = Color::Rgb(235, 240, 248);
-pub const TEXT_SECONDARY: Color = Color::Rgb(156, 168, 188);
-pub const TEXT_DIM: Color = Color::Rgb(96, 108, 128);
-
-pub const THINK_STYLE: Style = Style::new().fg(TEXT_DIM).add_modifier(Modifier::ITALIC);
-pub const PROMPT_STYLE: Style = Style::new().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD);
-pub const BOLD_PRIMARY: Style = Style::new().fg(TEXT_PRIMARY).add_modifier(Modifier::BOLD);
-pub const DIM_STYLE: Style = Style::new().fg(TEXT_DIM);
-pub const SECONDARY_STYLE: Style = Style::new().fg(TEXT_SECONDARY);
-pub const KEYCAP_STYLE: Style = Style::new()
-    .fg(TEXT_PRIMARY)
-    .bg(BG_PILL)
-    .add_modifier(Modifier::BOLD);
-
-const PIXEL_SPIN: &[&str] = &["▖", "▘", "▝", "▗"];
-
-const LOGO_ROWS: &[&str] = &[
-    "██████╗  ██╗   ██╗ ██╗   ██╗",
-    "██╔══██╗ ██║   ██║ ╚██╗ ██╔╝",
-    "██████╔╝ ██║   ██║  ╚████╔╝ ",
-    "██╔══██╗ ██║   ██║   ╚██╔╝  ",
-    "██║  ██║ ╚██████╔╝    ██║   ",
-    "╚═╝  ╚═╝  ╚═════╝     ╚═╝   ",
-];
-
-/// Smooth symmetric 4-frame quadrant pixel spinner (~8 FPS).
-pub fn pixel_spinner(tick: u64) -> &'static str {
-    PIXEL_SPIN[((tick / 4) as usize) % PIXEL_SPIN.len()]
+/// Returns the currently active TUI theme.
+pub fn active_theme() -> &'static Theme {
+    let idx = ACTIVE_THEME_IDX.load(Ordering::Relaxed);
+    if let Some(t) = DARK_THEMES.get(idx) {
+        t
+    } else if let Some(t) = LIGHT_THEMES.get(idx.saturating_sub(DARK_THEMES.len())) {
+        t
+    } else {
+        &DARK_THEMES[0]
+    }
 }
 
-/// Sleek OpenCode-style ping-pong pixel scanner (`■■■■■■`) with smooth RGB luminance trail.
-pub fn pixel_wave(tick: u64, width: usize) -> Vec<Span<'static>> {
-    if width == 0 {
-        return Vec::new();
-    }
-    let span = width.saturating_sub(1).max(1);
-    let cycle = span * 2;
-    let step = ((tick / 2) as usize) % cycle;
-    let head = if step <= span { step } else { cycle - step };
+/// Returns all built-in light and dark themes.
+pub fn all_themes() -> Vec<&'static Theme> {
+    DARK_THEMES.iter().chain(LIGHT_THEMES.iter()).collect()
+}
 
-    (0..width)
-        .map(|i| {
-            let color = match head.abs_diff(i) {
-                0 => Color::Rgb(255, 196, 108),
-                1 => Color::Rgb(186, 134, 72),
-                2 => Color::Rgb(96, 78, 58),
-                _ => Color::Rgb(40, 46, 60),
-            };
-            Span::styled("■", Style::new().fg(color))
+/// Switches the active theme by name (case-insensitive) and returns it if found.
+pub fn set_theme_by_name(name: &str) -> Option<&'static Theme> {
+    let needle = name.trim().to_ascii_lowercase();
+    let all = all_themes();
+    let idx = all
+        .iter()
+        .position(|t| t.name == needle || t.label.to_ascii_lowercase() == needle)?;
+    ACTIVE_THEME_IDX.store(idx, Ordering::Relaxed);
+    Some(all[idx])
+}
+
+/// Filters built-in themes by substring query on name, label, or `light`/`dark`.
+pub fn filtered_themes(query: &str) -> Vec<&'static Theme> {
+    let q = query.trim().to_ascii_lowercase();
+    all_themes()
+        .into_iter()
+        .filter(|t| {
+            q.is_empty()
+                || t.name.contains(&q)
+                || t.label.to_ascii_lowercase().contains(&q)
+                || (q == "light" && t.is_light)
+                || (q == "dark" && !t.is_light)
         })
         .collect()
 }
 
-/// Subtle streaming cursor span that pulses softly in RGB without glyph jitter.
+const BRAILLE_SPIN: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// Smooth 10-frame braille spinner used only while the agent is actively working.
+pub fn pixel_spinner(tick: u64) -> &'static str {
+    BRAILLE_SPIN[(tick as usize) % BRAILLE_SPIN.len()]
+}
+
+/// Subtle neutral streaming cursor that pulses softly without neon glare.
 pub fn streaming_cursor(tick: u64) -> Span<'static> {
-    let color = match ((tick / 4) as usize) % 4 {
-        0 | 1 => ACCENT_CYAN,
-        2 => Color::Rgb(54, 130, 146),
-        _ => Color::Rgb(36, 68, 82),
+    let t = active_theme();
+    let color = match ((tick / 2) as usize) % 4 {
+        0 | 1 => t.text_secondary,
+        2 => t.text_dim,
+        _ => t.border_dim,
     };
     Span::styled("▎", Style::new().fg(color))
 }
 
-/// Chunky pixel progress meter (`▓▓▓░░░`) for context window utilization.
-pub fn pixel_meter(ratio: f64, width: usize) -> Vec<Span<'static>> {
-    let clamped = ratio.clamp(0.0, 1.0);
-    let filled = ((clamped * width as f64).round() as usize).min(width);
-    let fill_color = if clamped >= 0.85 {
-        ACCENT_ROSE
-    } else if clamped >= 0.65 {
-        ACCENT_AMBER
-    } else {
-        ACCENT_MINT
-    };
-    let mut spans = Vec::with_capacity(2);
-    if filled > 0 {
-        spans.push(Span::styled(
-            "▓".repeat(filled),
-            Style::new().fg(fill_color),
-        ));
-    }
-    if filled < width {
-        spans.push(Span::styled(
-            "░".repeat(width - filled),
-            Style::new().fg(BORDER_DIM),
-        ));
-    }
-    spans
-}
-
-/// Pixel-block `RUY` welcome wordmark with a slow diagonal pixel shimmer.
-pub fn pixel_logo_lines(tick: u64) -> Vec<Line<'static>> {
-    let sweep = ((tick / 2) as usize) % 44;
-    LOGO_ROWS
-        .iter()
-        .enumerate()
-        .map(|(row_idx, row)| {
-            let spans: Vec<Span<'static>> = row
-                .chars()
-                .enumerate()
-                .map(|(col_idx, ch)| {
-                    if ch == ' ' {
-                        return Span::raw(" ");
-                    }
-                    let diag = col_idx + row_idx * 2;
-                    let color = if diag.abs_diff(sweep) <= 1 {
-                        Color::Rgb(255, 220, 150)
-                    } else if diag.abs_diff(sweep) <= 3 {
-                        ACCENT_AMBER
-                    } else if ch == '█' {
-                        ACCENT_CYAN
-                    } else {
-                        Color::Rgb(62, 118, 146)
-                    };
-                    Span::styled(ch.to_string(), Style::new().fg(color))
-                })
-                .collect();
-            Line::from(spans)
-        })
-        .collect()
-}
-
-/// Renders a pixel keycap + muted description pair: `[key] label`.
+/// Renders a quiet keycap + muted description pair: `[key] label`.
 pub fn keycap(key: &'static str, label: &'static str) -> Vec<Span<'static>> {
+    let t = active_theme();
     vec![
-        Span::styled(format!(" {key} "), KEYCAP_STYLE),
-        Span::styled(format!(" {label}  "), DIM_STYLE),
+        Span::styled(format!(" {key} "), t.keycap_style()),
+        Span::styled(format!(" {label}  "), t.dim_style()),
     ]
 }
 
@@ -170,5 +98,22 @@ pub fn format_duration(ms: u64) -> String {
     } else {
         let secs = ms / 1_000;
         format!("{}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{active_theme, all_themes, filtered_themes, set_theme_by_name};
+
+    #[test]
+    fn exposes_ten_light_and_dark_themes_and_switches_cleanly() {
+        assert!(all_themes().len() >= 10);
+        assert!(filtered_themes("light").len() >= 4);
+        assert!(filtered_themes("dark").len() >= 6);
+
+        let prev = active_theme().name;
+        assert_eq!(set_theme_by_name("paper").map(|t| t.is_light), Some(true));
+        assert_eq!(active_theme().name, "paper");
+        assert!(set_theme_by_name(prev).is_some());
     }
 }

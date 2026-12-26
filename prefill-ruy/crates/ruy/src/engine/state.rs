@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
@@ -6,7 +8,7 @@ use crate::engine::permissions::{PermissionMode, RiskLevel};
 use crate::metrics::{RunMetrics, TurnMetrics};
 use crate::tools::ToolOutput;
 use crate::tools::web::WebSearchConfig;
-use crate::types::ReasoningEffort;
+use crate::types::{Message, ReasoningEffort};
 
 /// Runtime configuration for `AgentEngine`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,8 +49,12 @@ pub enum AgentState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserCommand {
     Prompt(String),
+    PromptWithBlocks(Vec<crate::types::ContentBlock>),
     Steer(String),
     Approve {
+        tool_use_id: String,
+    },
+    ApproveSession {
         tool_use_id: String,
     },
     Deny {
@@ -58,6 +64,12 @@ pub enum UserCommand {
     SetConfig(Box<Config>),
     SetWebSearch(Option<WebSearchConfig>),
     SetReasoning(ReasoningEffort),
+    SetPermissionMode(PermissionMode),
+    LoadSession {
+        path: PathBuf,
+        messages: Vec<Message>,
+    },
+    Rewind(usize),
     Compact,
     Clear,
     Cancel,
@@ -80,6 +92,10 @@ pub enum AgentEvent {
         id: String,
         name: String,
     },
+    ToolOutputDelta {
+        id: String,
+        chunk: String,
+    },
     ApprovalRequired {
         id: String,
         name: String,
@@ -91,6 +107,11 @@ pub enum AgentEvent {
     Compacted {
         before_tokens: usize,
         after_tokens: usize,
+    },
+    Rewound {
+        steps: usize,
+        files_restored: usize,
+        files_removed: usize,
     },
     SteerApplied(String),
     Error(String),

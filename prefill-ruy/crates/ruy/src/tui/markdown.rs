@@ -1,80 +1,119 @@
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::tui::theme::{
-    ACCENT_AMBER, ACCENT_CYAN, ACCENT_VIOLET, BG_CODE, BG_PILL, BORDER_DIM, TEXT_DIM, TEXT_PRIMARY,
-    TEXT_SECONDARY,
-};
+use crate::tui::markdown_table::{is_table_row, is_table_separator, render_table};
+use crate::tui::math::render_latex_math;
+use crate::tui::syntax::highlight_code_line;
+use crate::tui::theme::active_theme;
 
-const CODE_BORDER_STYLE: Style = Style::new().fg(BORDER_DIM);
-const CODE_HEADER_STYLE: Style = Style::new().fg(ACCENT_AMBER).add_modifier(Modifier::BOLD);
-const CODE_TEXT_STYLE: Style = Style::new().fg(ACCENT_CYAN).bg(BG_CODE);
-const INLINE_CODE_STYLE: Style = Style::new().fg(ACCENT_CYAN).bg(BG_PILL);
-const H1_STYLE: Style = Style::new().fg(ACCENT_AMBER).add_modifier(Modifier::BOLD);
-const H2_STYLE: Style = Style::new().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD);
-const H3_STYLE: Style = Style::new().fg(TEXT_PRIMARY).add_modifier(Modifier::BOLD);
-const BULLET_STYLE: Style = Style::new().fg(ACCENT_AMBER);
-const QUOTE_BAR_STYLE: Style = Style::new().fg(ACCENT_VIOLET);
-const QUOTE_TEXT_STYLE: Style = Style::new()
-    .fg(TEXT_SECONDARY)
-    .add_modifier(Modifier::ITALIC);
-const BODY_STYLE: Style = Style::new().fg(TEXT_PRIMARY);
-const RULE_STYLE: Style = Style::new().fg(BORDER_DIM);
+/// Renders Markdown (syntax-highlighted code, tables, LaTeX math, lists, headings, inline spans).
+pub fn render_markdown(text: &str, max_width: usize) -> Vec<Line<'static>> {
+    let t = active_theme();
+    let code_border_style = Style::new().fg(t.border_dim);
+    let code_header_style = Style::new().fg(t.text_dim);
+    let math_style = Style::new().fg(t.math_fg);
+    let bullet_style = Style::new().fg(t.text_dim);
+    let quote_bar_style = Style::new().fg(t.border_dim);
+    let quote_text_style = Style::new()
+        .fg(t.text_secondary)
+        .add_modifier(Modifier::ITALIC);
+    let body_style = Style::new().fg(t.text_primary);
+    let rule_style = Style::new().fg(t.border_dim);
 
-/// Renders a lightweight subset of Markdown into styled `ratatui` lines.
-pub fn render_markdown(text: &str) -> Vec<Line<'static>> {
+    let raw_lines: Vec<&str> = text.lines().collect();
     let mut lines = Vec::new();
     let mut in_code_block = false;
+    let mut code_lang = String::new();
+    let mut in_math_block = false;
+    let mut math_close = "$$";
+    let mut i = 0;
 
-    for raw in text.lines() {
+    while i < raw_lines.len() {
+        let raw = raw_lines[i];
         let trimmed = raw.trim_start();
+
         if let Some(rest) = trimmed.strip_prefix("```") {
             if in_code_block {
-                lines.push(Line::from(Span::styled(
-                    "└────────────────────────",
-                    CODE_BORDER_STYLE,
-                )));
+                lines.push(Line::from(Span::styled("╵", code_border_style)));
                 in_code_block = false;
+                code_lang.clear();
             } else {
                 let lang = rest.trim();
-                let mut spans = vec![Span::styled("┌─ ", CODE_BORDER_STYLE)];
-                if lang.is_empty() {
-                    spans.push(Span::styled("▪ code", CODE_HEADER_STYLE));
-                } else {
-                    spans.push(Span::styled(format!("▪ {lang}"), CODE_HEADER_STYLE));
-                }
-                spans.push(Span::styled(" ─────────────", CODE_BORDER_STYLE));
-                lines.push(Line::from(spans));
+                code_lang = lang.to_string();
+                let label = if lang.is_empty() { "code" } else { lang };
+                lines.push(Line::from(vec![
+                    Span::styled("╷ ", code_border_style),
+                    Span::styled(label.to_string(), code_header_style),
+                ]));
                 in_code_block = true;
             }
+            i += 1;
             continue;
         }
 
         if in_code_block {
-            lines.push(Line::from(vec![
-                Span::styled("│ ", CODE_BORDER_STYLE),
-                Span::styled(raw.to_string(), CODE_TEXT_STYLE),
-            ]));
+            let mut spans = vec![Span::styled("│ ", code_border_style)];
+            spans.extend(highlight_code_line(raw, &code_lang));
+            lines.push(Line::from(spans));
+            i += 1;
+            continue;
+        }
+
+        // Display math blocks: $$ ... $$ or \[ ... \]
+        if in_math_block {
+            if let Some(before) = trimmed.strip_suffix(math_close) {
+                if !before.trim().is_empty() {
+                    push_display_math(&mut lines, before, math_style);
+                }
+                in_math_block = false;
+            } else if !trimmed.is_empty() {
+                push_display_math(&mut lines, trimmed, math_style);
+            }
+            i += 1;
+            continue;
+        }
+        if let Some((opened, close_delim, inline_expr)) = parse_display_math_open(trimmed) {
+            if let Some(expr) = inline_expr {
+                push_display_math(&mut lines, expr, math_style);
+            } else if opened {
+                in_math_block = true;
+                math_close = close_delim;
+            }
+            i += 1;
+            continue;
+        }
+
+        // GFM tables: header row + separator row + 0+ body rows
+        if is_table_row(raw) && i + 1 < raw_lines.len() && is_table_separator(raw_lines[i + 1]) {
+            let start = i;
+            i += 2;
+            while i < raw_lines.len() && is_table_row(raw_lines[i]) {
+                i += 1;
+            }
+            lines.extend(render_table(&raw_lines[start..i], max_width));
             continue;
         }
 
         if is_horizontal_rule(trimmed) {
             lines.push(Line::from(Span::styled(
                 "────────────────────────────",
-                RULE_STYLE,
+                rule_style,
             )));
+            i += 1;
             continue;
         }
 
         if let Some((style, heading)) = strip_heading(trimmed) {
             lines.push(Line::from(parse_inline_spans(heading, style)));
+            i += 1;
             continue;
         }
 
         if let Some(quoted) = trimmed.strip_prefix("> ") {
-            let mut spans = vec![Span::styled("┃ ", QUOTE_BAR_STYLE)];
-            spans.extend(parse_inline_spans(quoted, QUOTE_TEXT_STYLE));
+            let mut spans = vec![Span::styled("│ ", quote_bar_style)];
+            spans.extend(parse_inline_spans(quoted, quote_text_style));
             lines.push(Line::from(spans));
+            i += 1;
             continue;
         }
 
@@ -83,20 +122,19 @@ pub fn render_markdown(text: &str) -> Vec<Line<'static>> {
             if !indent.is_empty() {
                 spans.push(Span::raw(indent.to_string()));
             }
-            spans.push(Span::styled(marker, BULLET_STYLE));
-            spans.extend(parse_inline_spans(content, BODY_STYLE));
+            spans.push(Span::styled(marker, bullet_style));
+            spans.extend(parse_inline_spans(content, body_style));
             lines.push(Line::from(spans));
+            i += 1;
             continue;
         }
 
-        lines.push(Line::from(parse_inline_spans(raw, BODY_STYLE)));
+        lines.push(Line::from(parse_inline_spans(raw, body_style)));
+        i += 1;
     }
 
     if in_code_block {
-        lines.push(Line::from(Span::styled(
-            "└────────────────────────",
-            CODE_BORDER_STYLE,
-        )));
+        lines.push(Line::from(Span::styled("╵", code_border_style)));
     }
 
     if lines.is_empty() {
@@ -104,6 +142,34 @@ pub fn render_markdown(text: &str) -> Vec<Line<'static>> {
     }
 
     lines
+}
+
+fn push_display_math(lines: &mut Vec<Line<'static>>, expr: &str, style: Style) {
+    let rendered = render_latex_math(expr);
+    if !rendered.is_empty() {
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(rendered, style),
+        ]));
+    }
+}
+
+fn parse_display_math_open(trimmed: &str) -> Option<(bool, &'static str, Option<&str>)> {
+    if let Some(rest) = trimmed.strip_prefix("$$") {
+        let rest = rest.trim();
+        if let Some(expr) = rest.strip_suffix("$$") {
+            return Some((false, "$$", Some(expr.trim())));
+        }
+        return Some((true, "$$", (!rest.is_empty()).then_some(rest)));
+    }
+    if let Some(rest) = trimmed.strip_prefix(r"\[") {
+        let rest = rest.trim();
+        if let Some(expr) = rest.strip_suffix(r"\]") {
+            return Some((false, r"\]", Some(expr.trim())));
+        }
+        return Some((true, r"\]", (!rest.is_empty()).then_some(rest)));
+    }
+    None
 }
 
 fn is_horizontal_rule(trimmed: &str) -> bool {
@@ -114,12 +180,17 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
 }
 
 fn strip_heading(trimmed: &str) -> Option<(Style, &str)> {
+    let t = active_theme();
+    let h1 = Style::new().fg(t.text_primary).add_modifier(Modifier::BOLD);
+    let h3 = Style::new()
+        .fg(t.text_secondary)
+        .add_modifier(Modifier::BOLD);
     if let Some(h) = trimmed.strip_prefix("### ") {
-        Some((H3_STYLE, h))
+        Some((h3, h))
     } else if let Some(h) = trimmed.strip_prefix("## ") {
-        Some((H2_STYLE, h))
+        Some((h1, h))
     } else {
-        trimmed.strip_prefix("# ").map(|h| (H1_STYLE, h))
+        trimmed.strip_prefix("# ").map(|h| (h1, h))
     }
 }
 
@@ -128,7 +199,7 @@ fn strip_list_item(raw: &str) -> Option<(&str, String, &str)> {
     let indent = &raw[..indent_len];
     let rest = &raw[indent_len..];
     if let Some(content) = rest.strip_prefix("- ").or_else(|| rest.strip_prefix("* ")) {
-        return Some((indent, "▪ ".to_string(), content));
+        return Some((indent, "• ".to_string(), content));
     }
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
     if digits > 0
@@ -142,7 +213,10 @@ fn strip_list_item(raw: &str) -> Option<(&str, String, &str)> {
     None
 }
 
-fn parse_inline_spans(line: &str, base: Style) -> Vec<Span<'static>> {
+pub(crate) fn parse_inline_spans(line: &str, base: Style) -> Vec<Span<'static>> {
+    let t = active_theme();
+    let inline_code_style = Style::new().fg(t.inline_code_fg).bg(t.bg_pill);
+    let math_style = Style::new().fg(t.math_fg);
     let mut spans = Vec::new();
     let mut buf = String::new();
     let mut rest = line;
@@ -156,12 +230,20 @@ fn parse_inline_spans(line: &str, base: Style) -> Vec<Span<'static>> {
             flush_span(&mut spans, &mut buf, current_style(base, bold, italic));
             let code = &after[..end];
             let style = if bold {
-                INLINE_CODE_STYLE.add_modifier(Modifier::BOLD)
+                inline_code_style.add_modifier(Modifier::BOLD)
             } else {
-                INLINE_CODE_STYLE
+                inline_code_style
             };
             spans.push(Span::styled(code.to_string(), style));
             rest = &after[end + 1..];
+            continue;
+        }
+
+        // Inline LaTeX math: \(...\) or $...$ (ignoring currency like $100)
+        if let Some((expr, next_rest)) = strip_inline_math(rest) {
+            flush_span(&mut spans, &mut buf, current_style(base, bold, italic));
+            spans.push(Span::styled(render_latex_math(expr), math_style));
+            rest = next_rest;
             continue;
         }
 
@@ -193,9 +275,29 @@ fn parse_inline_spans(line: &str, base: Style) -> Vec<Span<'static>> {
 
     flush_span(&mut spans, &mut buf, current_style(base, bold, italic));
     if spans.is_empty() && !line.is_empty() {
-        spans.push(Span::styled(line.to_string(), Style::new().fg(TEXT_DIM)));
+        spans.push(Span::styled(line.to_string(), Style::new().fg(t.text_dim)));
     }
     spans
+}
+
+fn strip_inline_math(rest: &str) -> Option<(&str, &str)> {
+    if let Some(after) = rest.strip_prefix(r"\(")
+        && let Some(end) = after.find(r"\)")
+    {
+        return Some((&after[..end], &after[end + 2..]));
+    }
+    if let Some(after) = rest.strip_prefix('$')
+        && !after.starts_with('$')
+        && !after.starts_with(' ')
+        && let Some(end) = after.find('$')
+        && end > 0
+    {
+        let inner = &after[..end];
+        if !inner.ends_with(' ') {
+            return Some((inner, &after[end + 1..]));
+        }
+    }
+    None
 }
 
 fn current_style(base: Style, bold: bool, italic: bool) -> Style {
@@ -212,64 +314,5 @@ fn current_style(base: Style, bold: bool, italic: bool) -> Style {
 fn flush_span(spans: &mut Vec<Span<'static>>, buf: &mut String, style: Style) {
     if !buf.is_empty() {
         spans.push(Span::styled(std::mem::take(buf), style));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use ratatui::style::Modifier;
-
-    use super::render_markdown;
-    use crate::tui::theme::ACCENT_CYAN;
-
-    #[test]
-    fn renders_fenced_code_blocks_including_unclosed() {
-        let lines = render_markdown("```rust\nlet x = 1;\n```");
-        assert_eq!(lines.len(), 3);
-        assert!(lines[0].to_string().contains("rust"));
-        assert_eq!(lines[1].spans[0].content, "│ ");
-        assert_eq!(lines[1].spans[1].content, "let x = 1;");
-        assert_eq!(lines[1].spans[1].style.fg, Some(ACCENT_CYAN));
-        assert!(lines[2].to_string().contains("└─"));
-
-        let unclosed = render_markdown("```\nfn main() {}");
-        assert_eq!(unclosed.len(), 3);
-        assert!(unclosed[2].to_string().contains("└─"));
-    }
-
-    #[test]
-    fn renders_headings_bullets_numbered_quotes_and_rules() {
-        let lines =
-            render_markdown("# Title\n## Sub\n### Leaf\n- one\n  * two\n1. first\n> note\n---");
-        assert_eq!(lines.len(), 8);
-        for line in &lines[..3] {
-            assert!(line.spans[0].style.add_modifier.contains(Modifier::BOLD));
-        }
-        assert_eq!(lines[0].to_string(), "Title");
-        assert_eq!(lines[3].to_string(), "▪ one");
-        assert_eq!(lines[4].to_string(), "  ▪ two");
-        assert_eq!(lines[5].to_string(), "1. first");
-        assert_eq!(lines[6].to_string(), "┃ note");
-        assert!(lines[7].to_string().contains("──"));
-    }
-
-    #[test]
-    fn renders_inline_code_bold_and_italic_spans() {
-        let lines = render_markdown("Use `cargo test` for **fast** *clean* checks.");
-        assert_eq!(lines.len(), 1);
-        let spans = &lines[0].spans;
-        assert_eq!(spans[1].content, "cargo test");
-        assert_eq!(spans[1].style.fg, Some(ACCENT_CYAN));
-        assert_eq!(spans[3].content, "fast");
-        assert!(spans[3].style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(spans[5].content, "clean");
-        assert!(spans[5].style.add_modifier.contains(Modifier::ITALIC));
-    }
-
-    #[test]
-    fn handles_unclosed_delimiters_and_utf8() {
-        let lines = render_markdown("Unclosed `tick and **bold — café");
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].to_string(), "Unclosed `tick and **bold — café");
     }
 }

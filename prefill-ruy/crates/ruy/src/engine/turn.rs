@@ -3,12 +3,10 @@ use std::time::Instant;
 
 use tokio::sync::mpsc;
 
-use crate::engine::budget::{LoopAction, LoopDetector};
-use crate::engine::permissions::{self, PermissionMode};
 use crate::engine::state::{AgentEvent, AgentState, UserCommand};
 use crate::error::RuyError;
 use crate::provider::{ChatRequest, ChatResponse, Provider, StopReason, StreamEvent};
-use crate::tools::{ToolCall, ToolOutput, ToolRunner};
+use crate::tools::ToolCall;
 use crate::types::{ContentBlock, Message};
 
 pub(super) struct TurnControl<'a, 'b> {
@@ -23,12 +21,6 @@ pub(super) enum StreamTurnOutcome {
         ttft_ms: Option<u64>,
     },
     Cancelled,
-}
-
-pub(super) struct ToolBatchOutcome {
-    pub outputs: Vec<ToolOutput>,
-    pub cancelled: bool,
-    pub doom_aborted: bool,
 }
 
 pub(super) async fn emit_state(
@@ -120,7 +112,7 @@ async fn recv_command(
     }
 }
 
-async fn wait_for_cancel(ctrl: &mut TurnControl<'_, '_>) {
+pub(super) async fn wait_for_cancel(ctrl: &mut TurnControl<'_, '_>) {
     let Some(rx) = ctrl.cmd_rx.as_mut() else {
         std::future::pending::<()>().await;
         return;
@@ -145,153 +137,6 @@ pub(super) fn drain_steers(ctrl: &mut TurnControl<'_, '_>) {
             other => ctrl.deferred_cmds.push_back(other),
         }
     }
-}
-
-pub(super) async fn resolve_and_run_tools(
-    tools: &ToolRunner,
-    calls: &[ToolCall],
-    mode: PermissionMode,
-    state: &mut AgentState,
-    ctrl: &mut TurnControl<'_, '_>,
-    event_tx: &mpsc::Sender<AgentEvent>,
-    loop_detector: &mut LoopDetector,
-) -> ToolBatchOutcome {
-    let mut slots: Vec<Option<(ToolOutput, bool)>> = vec![None; calls.len()];
-    let mut approved_indices = Vec::new();
-    let mut approved_calls = Vec::new();
-    let mut cancelled = false;
-
-    for (idx, call) in calls.iter().enumerate() {
-        if cancelled {
-            slots[idx] = Some((ToolOutput::err(&call.id, "cancelled by user"), false));
-            continue;
-        }
-        let risk = permissions::classify_tool(call);
-        if !permissions::needs_approval(mode, risk) {
-            approved_indices.push(idx);
-            approved_calls.push(call.clone());
-            continue;
-        }
-
-        emit_state(state, AgentState::AwaitingApproval, event_tx).await;
-        let _ = event_tx
-            .send(AgentEvent::ApprovalRequired {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                risk,
-                preview: permissions::tool_preview(call),
-            })
-            .await;
-
-        match wait_for_approval(&call.id, ctrl).await {
-            ApprovalDecision::Approve => {
-                approved_indices.push(idx);
-                approved_calls.push(call.clone());
-            }
-            ApprovalDecision::Deny(reason) => {
-                slots[idx] = Some((ToolOutput::err(&call.id, reason), false));
-            }
-            ApprovalDecision::Cancel => {
-                cancelled = true;
-                slots[idx] = Some((ToolOutput::err(&call.id, "cancelled by user"), false));
-            }
-        }
-    }
-
-    if !approved_calls.is_empty() {
-        emit_state(state, AgentState::RunningTools, event_tx).await;
-        let batch_result = tokio::select! {
-            outputs = tools.execute_batch(&approved_calls) => Some(outputs),
-            _ = wait_for_cancel(ctrl) => None,
-        };
-        match batch_result {
-            Some(batch_outputs) => {
-                for (orig_idx, out) in approved_indices.into_iter().zip(batch_outputs) {
-                    slots[orig_idx] = Some((out, true));
-                }
-            }
-            None => {
-                cancelled = true;
-                for (orig_idx, call) in approved_indices.into_iter().zip(&approved_calls) {
-                    slots[orig_idx] = Some((ToolOutput::err(&call.id, "cancelled by user"), false));
-                }
-            }
-        }
-    }
-
-    let mut outputs = Vec::with_capacity(calls.len());
-    let mut doom_aborted = false;
-    for (call, slot) in calls.iter().zip(slots) {
-        let (mut out, executed) = slot.unwrap_or_else(|| {
-            (
-                ToolOutput::err(&call.id, "internal error: missing tool output"),
-                false,
-            )
-        });
-        if executed {
-            if out.is_error {
-                match loop_detector.record_error(call, &out.content) {
-                    LoopAction::Continue => {}
-                    LoopAction::Redirect => {
-                        out.content.push_str(
-                            "\n[ruy] Repeated identical failure detected. Try a different approach.",
-                        );
-                    }
-                    LoopAction::Abort => {
-                        out.content.push_str(
-                            "\n[ruy] Aborting: repeated identical failure threshold reached.",
-                        );
-                        doom_aborted = true;
-                    }
-                }
-            } else {
-                loop_detector.record_success(&call.name);
-            }
-        }
-        let _ = event_tx.send(AgentEvent::ToolFinished(out.clone())).await;
-        outputs.push(out);
-    }
-
-    ToolBatchOutcome {
-        outputs,
-        cancelled,
-        doom_aborted,
-    }
-}
-
-enum ApprovalDecision {
-    Approve,
-    Deny(String),
-    Cancel,
-}
-
-async fn wait_for_approval(tool_use_id: &str, ctrl: &mut TurnControl<'_, '_>) -> ApprovalDecision {
-    let Some(rx) = ctrl.cmd_rx.as_mut() else {
-        return ApprovalDecision::Deny(
-            "tool call denied: approval channel unavailable".to_string(),
-        );
-    };
-    while let Some(cmd) = rx.recv().await {
-        match cmd {
-            UserCommand::Approve { tool_use_id: id } if id == tool_use_id => {
-                return ApprovalDecision::Approve;
-            }
-            UserCommand::Deny {
-                tool_use_id: id,
-                reason,
-            } if id == tool_use_id => {
-                let msg = match reason {
-                    Some(r) if !r.trim().is_empty() => format!("tool call denied by user: {r}"),
-                    _ => "tool call denied by user".to_string(),
-                };
-                return ApprovalDecision::Deny(msg);
-            }
-            UserCommand::Steer(msg) if !msg.trim().is_empty() => ctrl.pending_steers.push(msg),
-            UserCommand::Cancel => return ApprovalDecision::Cancel,
-            other => ctrl.deferred_cmds.push_back(other),
-        }
-    }
-    ApprovalDecision::Deny("tool call denied: approval channel closed".to_string())
 }
 
 pub(super) async fn consume_steers(

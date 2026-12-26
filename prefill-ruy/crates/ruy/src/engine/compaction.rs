@@ -42,7 +42,7 @@ pub fn compact_if_needed(
     (after < before).then_some((before, after))
 }
 
-fn prune_stale_tool_outputs(messages: &mut [Message]) {
+pub(crate) fn prune_stale_tool_outputs(messages: &mut [Message]) {
     let prune_end = messages.len().saturating_sub(KEEP_RECENT_MESSAGES);
     for msg in &mut messages[..prune_end] {
         for block in &mut msg.content {
@@ -98,7 +98,7 @@ fn fold_middle_turns(messages: &mut Vec<Message>) {
 }
 
 /// Finds a split index that never severs an assistant `ToolUse` from its user `ToolResult`.
-fn find_safe_split(messages: &[Message], target: usize) -> Option<usize> {
+pub(crate) fn find_safe_split(messages: &[Message], target: usize) -> Option<usize> {
     let is_safe = |idx: usize| -> bool {
         idx >= 2
             && idx < messages.len()
@@ -145,6 +145,7 @@ fn message_chars(msg: &Message) -> usize {
                 content,
                 ..
             } => tool_use_id.len() + content.chars().count(),
+            ContentBlock::Image { .. } => 4_000,
         })
         .sum()
 }

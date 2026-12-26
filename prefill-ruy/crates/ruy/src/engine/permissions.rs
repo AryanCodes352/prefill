@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+pub use crate::engine::policy::{
+    ApprovalPolicy, PermissionMode, SessionAllowlist, evaluate_policy,
+};
 use crate::tools::ToolCall;
 
 const DESTRUCTIVE_PATTERNS: &[&str] = &[
@@ -41,18 +44,12 @@ pub enum RiskLevel {
     Destructive,
 }
 
-/// Controls whether mutating tool calls pause for explicit user approval.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum PermissionMode {
-    #[default]
-    AutoApprove,
-    Interactive,
-}
-
 /// Classifies a tool call as read-only, write, or destructive.
 pub fn classify_tool(call: &ToolCall) -> RiskLevel {
     match call.name.as_str() {
-        "read_file" | "search" | "list_dir" | "web_search" | "web_fetch" => RiskLevel::ReadOnly,
+        "read_file" | "search" | "list_dir" | "web_search" | "web_fetch" | "subagent" => {
+            RiskLevel::ReadOnly
+        }
         "write_file" | "edit_file" => RiskLevel::Write,
         "bash" => call
             .input
@@ -65,10 +62,13 @@ pub fn classify_tool(call: &ToolCall) -> RiskLevel {
 }
 
 /// Returns `true` when `mode` requires user approval before running a tool of `risk`.
+#[cfg(test)]
 pub fn needs_approval(mode: PermissionMode, risk: RiskLevel) -> bool {
     match mode {
         PermissionMode::AutoApprove => false,
-        PermissionMode::Interactive => risk != RiskLevel::ReadOnly,
+        PermissionMode::AutoEdit | PermissionMode::Interactive | PermissionMode::Plan => {
+            risk != RiskLevel::ReadOnly
+        }
     }
 }
 

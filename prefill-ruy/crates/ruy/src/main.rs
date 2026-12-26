@@ -6,19 +6,34 @@ mod config_store;
 mod engine;
 mod error;
 mod headless;
+mod image;
+mod instructions;
 mod metrics;
 mod presets;
+mod pricing;
 mod provider;
 mod session;
+mod skills;
 mod tools;
 mod tui;
 mod types;
 
+use std::io::{IsTerminal, Read};
 use std::process::ExitCode;
 
 use crate::cli::CliArgs;
 use crate::config::Config;
 use crate::error::RuyError;
+
+fn read_piped_stdin() -> Option<String> {
+    if std::io::stdin().is_terminal() {
+        return None;
+    }
+    let mut buf = String::new();
+    let _ = std::io::stdin().read_to_string(&mut buf);
+    let trimmed = buf.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
 
 fn run() -> Result<ExitCode, RuyError> {
     let args = CliArgs::parse_from(std::env::args().skip(1))?;
@@ -33,9 +48,17 @@ fn run() -> Result<ExitCode, RuyError> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    let code = if let Some(prompt) = &args.prompt {
+    let piped = read_piped_stdin();
+    let headless_prompt = match (&args.prompt, piped) {
+        (Some(p), Some(stdin)) => Some(format!("{stdin}\n\n{p}")),
+        (Some(p), None) => Some(p.clone()),
+        (None, Some(stdin)) => Some(stdin),
+        (None, None) => None,
+    };
+
+    let code = if let Some(prompt) = headless_prompt {
         let config = Config::load(&args)?;
-        headless::run_headless(&args, &config, prompt)?
+        headless::run_headless(&args, &config, &prompt)?
     } else {
         let config = match Config::load(&args) {
             Ok(cfg) => Some(cfg),

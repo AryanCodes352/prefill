@@ -86,6 +86,10 @@ pub enum ContentBlock {
         content: String,
         is_error: bool,
     },
+    Image {
+        media_type: String,
+        data: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

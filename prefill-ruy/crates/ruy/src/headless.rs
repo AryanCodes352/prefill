@@ -10,15 +10,20 @@ use crate::cli::CliArgs;
 use crate::config::Config;
 use crate::config_store::load_env_map;
 use crate::engine::permissions::PermissionMode;
+use crate::engine::prompt::build_system_prompt;
 use crate::engine::state::{AgentEvent, RunSummary, UserCommand};
 use crate::engine::{AgentEngine, EngineConfig};
 use crate::error::RuyError;
+use crate::image::load_image_block;
+use crate::instructions::load_project_instructions;
+use crate::pricing::{context_limit_for, estimate_cost_usd};
 use crate::provider::Provider;
-use crate::session::{SessionRecord, SessionStore};
+use crate::session::{SessionRecord, SessionStore, latest_session_path, resolve_resume_path};
+use crate::skills::SkillRegistry;
 use crate::tools::ToolRunner;
 use crate::tools::sandbox::WorkspaceRoot;
 use crate::tools::web::WebSearchConfig;
-use crate::types::TokenUsage;
+use crate::types::{ContentBlock, TokenUsage};
 
 const EXIT_SIGINT: u8 = 130;
 #[cfg(unix)]
@@ -37,6 +42,7 @@ pub struct HeadlessMetrics {
     pub duration_ms: u64,
     pub compactions: u32,
     pub stop_reason: String,
+    pub estimated_cost_usd: f64,
 }
 
 /// Single JSON object emitted to stdout when running with `--json`.
@@ -69,6 +75,7 @@ impl HeadlessOutput {
                 duration_ms: summary.metrics.duration_ms,
                 compactions: summary.metrics.compactions,
                 stop_reason: summary.metrics.stop_reason,
+                estimated_cost_usd: estimate_cost_usd(model, summary.metrics.total_usage),
             },
         }
     }
@@ -86,17 +93,42 @@ pub fn run_headless(args: &CliArgs, config: &Config, prompt: &str) -> Result<u8,
             .map_err(|err| RuyError::Config(format!("failed to read current directory: {err}")))?;
         let ws = WorkspaceRoot::new(&cwd).map_err(RuyError::Config)?;
         let web_cfg = WebSearchConfig::from_env_map(&load_env_map());
-        let tools = ToolRunner::new(ws).with_web_search(web_cfg);
+        let sandbox_bash = args.sandbox || std::env::var("RUY_SANDBOX").as_deref() == Ok("1");
+        let tools = ToolRunner::new(ws)
+            .with_web_search(web_cfg)
+            .with_sandbox_bash(sandbox_bash);
         let provider = Provider::from_config(config)?;
+        let permission_mode = match &args.permission_mode {
+            Some(raw) => PermissionMode::parse(raw)?,
+            None => PermissionMode::AutoApprove,
+        };
         let engine_config = EngineConfig {
             max_turns: u32::try_from(args.max_turns).unwrap_or(u32::MAX),
             reasoning: args.reasoning,
-            permission_mode: PermissionMode::AutoApprove,
+            permission_mode,
+            context_limit_tokens: context_limit_for(&config.model),
             ..EngineConfig::default()
         };
         let mut engine = AgentEngine::new(provider, tools, &cwd, engine_config);
+        if !args.no_instructions {
+            let inst = load_project_instructions(&cwd);
+            let skills = SkillRegistry::discover(&cwd);
+            engine =
+                engine.with_system_prompt(build_system_prompt(&cwd, Some(&inst), Some(&skills)));
+        }
 
-        if let Some(session_path) = &args.session {
+        let resume_path = if let Some(target) = &args.resume {
+            Some(resolve_resume_path(target).map_err(RuyError::Config)?)
+        } else if args.continue_session {
+            latest_session_path()
+        } else {
+            None
+        };
+        if let Some(ref path) = resume_path {
+            let prior = SessionStore::load_messages(path).map_err(RuyError::Config)?;
+            let store = SessionStore::open(path).map_err(RuyError::Config)?;
+            engine = engine.with_initial_messages(prior).with_session(store);
+        } else if let Some(session_path) = &args.session {
             let store = SessionStore::open(session_path).map_err(RuyError::Config)?;
             store
                 .append(&SessionRecord::Header {
@@ -108,31 +140,37 @@ pub fn run_headless(args: &CliArgs, config: &Config, prompt: &str) -> Result<u8,
             engine = engine.with_session(store);
         }
 
+        let mut blocks = vec![ContentBlock::Text {
+            text: prompt.to_string(),
+        }];
+        for img_path in &args.images {
+            blocks
+                .push(load_image_block(std::path::Path::new(img_path)).map_err(RuyError::Config)?);
+        }
+
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<UserCommand>(8);
         let signal_exit = Arc::new(AtomicU8::new(0));
         let signal_task = spawn_signal_watcher(cmd_tx, Arc::clone(&signal_exit));
-
         let opts = HeadlessRunOptions {
+            #[cfg(test)]
             prompt,
             provider_name: &config.provider_name,
             model: &config.model,
             json_mode: args.json,
         };
-        let mut stdout = io::stdout().lock();
-        let mut stderr = io::stderr().lock();
-        let result = execute_with_engine(
+        let (mut stdout, mut stderr) = (io::stdout().lock(), io::stderr().lock());
+        let result = execute_blocks_with_engine(
             &mut engine,
+            blocks,
             &opts,
             Some(&mut cmd_rx),
             &mut stdout,
             &mut stderr,
         )
         .await;
-
         signal_task.abort();
         let _ = signal_task.await;
         result?;
-
         Ok(signal_exit.load(Ordering::SeqCst))
     })
 }
@@ -173,6 +211,7 @@ async fn wait_for_termination_signal() -> u8 {
 
 /// Parameters for a single headless engine execution.
 pub struct HeadlessRunOptions<'a> {
+    #[cfg(test)]
     pub prompt: &'a str,
     pub provider_name: &'a str,
     pub model: &'a str,
@@ -180,8 +219,30 @@ pub struct HeadlessRunOptions<'a> {
 }
 
 /// Runs `engine` to completion (or cancel) and formats either plain or `--json` output.
+#[cfg(test)]
 pub async fn execute_with_engine(
     engine: &mut AgentEngine,
+    opts: &HeadlessRunOptions<'_>,
+    cmd_rx: Option<&mut mpsc::Receiver<UserCommand>>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<HeadlessOutput, RuyError> {
+    execute_blocks_with_engine(
+        engine,
+        vec![ContentBlock::Text {
+            text: opts.prompt.to_string(),
+        }],
+        opts,
+        cmd_rx,
+        stdout,
+        stderr,
+    )
+    .await
+}
+
+async fn execute_blocks_with_engine(
+    engine: &mut AgentEngine,
+    blocks: Vec<ContentBlock>,
     opts: &HeadlessRunOptions<'_>,
     cmd_rx: Option<&mut mpsc::Receiver<UserCommand>>,
     stdout: &mut impl Write,
@@ -190,7 +251,7 @@ pub async fn execute_with_engine(
     let (event_tx, mut event_rx) = mpsc::channel::<AgentEvent>(128);
     let run_fut = async {
         let res = engine
-            .run_prompt_with_commands(opts.prompt, cmd_rx, &event_tx)
+            .run_blocks_with_commands(blocks, cmd_rx, &event_tx)
             .await;
         drop(event_tx);
         res
