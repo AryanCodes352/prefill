@@ -1987,6 +1987,9 @@ export default function Suite(props: Props) {
                 <button type="button" className="phone-row" onClick={() => (setMoreMenu(false), sheetsApi.current?.exportFile("csv"))}>
                   Export values · CSV
                 </button>
+                <button type="button" className="phone-row" onClick={() => (setMoreMenu(false), sheetsApi.current?.exportFile("selection-csv"))}>
+                  Export selection · CSV
+                </button>
                 <button type="button" className="phone-row" onClick={() => (setMoreMenu(false), sheetsApi.current?.exportFile("png"))}>
                   Export selection · PNG
                 </button>
