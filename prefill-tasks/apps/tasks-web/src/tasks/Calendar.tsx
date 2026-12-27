@@ -160,6 +160,23 @@ export function Calendar({
   }, [tasks, days, ctx.recent]);
   const unscheduled = open.filter((t) => !t.data.due);
 
+  // Keep the selected weekday in view when rotating a phone or changing weeks.
+  const selectedDay = useRef<HTMLSpanElement>(null);
+  function revealDay() {
+    const grid = scroller.current;
+    const day = selectedDay.current;
+    if (!grid || !day) return;
+    const offset = day.getBoundingClientRect().left - grid.getBoundingClientRect().left;
+    grid.scrollLeft += offset - (grid.clientWidth + 56 - day.offsetWidth) / 2;
+  }
+  useLayoutEffect(() => {
+    const grid = scroller.current;
+    if (mode !== "week" || !grid) return;
+    const observer = new ResizeObserver(revealDay);
+    observer.observe(grid);
+    return () => observer.disconnect();
+  }, [mode, anchor]);
+
   // Open on the working day, not midnight.
   useLayoutEffect(() => {
     if (scroller.current) scroller.current.scrollTop = HOUR * 8 - 8;
@@ -254,7 +271,7 @@ export function Calendar({
         <button type="button" aria-label="Earlier" onClick={() => step(-1)} className="grid h-[30px] w-9 place-items-center [&>svg]:rotate-180">
           <Chevron />
         </button>
-        <button type="button" onClick={() => setAnchor(today)} className="h-[30px] border-x border-ink px-3 text-[13px] font-medium">
+        <button type="button" onClick={() => anchor === today ? revealDay() : setAnchor(today)} className="h-[30px] border-x border-ink px-3 text-[13px] font-medium">
           Today
         </button>
         <button type="button" aria-label="Later" onClick={() => step(1)} className="grid h-[30px] w-9 place-items-center">
@@ -356,13 +373,14 @@ export function Calendar({
       </p>
       <div className="flex items-start gap-5 max-xl:flex-col">
         <div className="min-w-0 flex-1 border border-ink bg-card max-xl:w-full max-md:border-x-0">
-          <div className={mode === "week" ? "overflow-x-auto" : ""}>
+          <div ref={scroller} className="max-h-[calc(min(65dvh,720px)+72px)] overflow-auto">
             <div className={mode === "week" ? "min-w-[680px]" : ""}>
+              <div className="sticky top-0 z-30 bg-card">
               {/* day heads */}
               <div className="grid border-b border-hair" style={{ gridTemplateColumns: `56px repeat(${cols}, minmax(0,1fr))` }}>
-                <span />
+                <span className="sticky left-0 z-10 bg-card" />
                 {days.map((d) => (
-                  <span key={d} className={`flex items-baseline gap-1.5 border-l border-row px-2 py-1.5 ${d === today ? "font-semibold" : ""}`}>
+                  <span key={d} ref={d === anchor ? selectedDay : null} aria-current={d === today ? "date" : undefined} className={`flex items-baseline gap-1.5 border-l border-row px-2 py-1.5 ${d === today ? "font-semibold" : ""}`}>
                     <span className="font-mono text-[11.5px] text-muted">{WEEKDAY[parseDay(d).getDay()]}</span>
                     <span className={`text-[14px] ${d === today ? "bg-ink px-1 text-paper" : ""}`}>{parseDay(d).getDate()}</span>
                   </span>
@@ -370,7 +388,7 @@ export function Calendar({
               </div>
               {/* no time */}
               <div className="grid border-b border-ink" style={{ gridTemplateColumns: `56px repeat(${cols}, minmax(0,1fr))` }}>
-                <span className="px-1.5 py-1.5 font-mono text-[10.5px] leading-tight text-muted">No time</span>
+                <span className="sticky left-0 z-10 bg-card px-1.5 py-1.5 font-mono text-[10.5px] leading-tight text-muted">No time</span>
                 {days.map((d) => {
                   const list = (byDay.get(d) ?? []).filter((t) => !t.data.time && (t.data.done === null || ctx.recent.has(t.id)));
                   const hot = drag?.target?.day === d && drag.target.min === null;
@@ -394,9 +412,9 @@ export function Calendar({
                 })}
               </div>
               {/* hours */}
-              <div ref={scroller} className="max-h-[min(65dvh,720px)] overflow-y-auto">
+              </div>
                 <div className="relative grid" style={{ gridTemplateColumns: `56px repeat(${cols}, minmax(0,1fr))`, height: HOUR * 24 }}>
-                  <div className="relative">
+                  <div className="sticky left-0 z-20 bg-card">
                     {Array.from({ length: 24 }, (_, h) => (
                       <span key={h} className="absolute right-2 -translate-y-1/2 font-mono text-[10.5px] text-muted" style={{ top: h * HOUR }}>
                         {h === 0 ? "" : timeLabel(toTime(h * 60)).replace(":00", "")}
@@ -507,7 +525,6 @@ export function Calendar({
                     );
                   })}
                 </div>
-              </div>
             </div>
           </div>
         </div>

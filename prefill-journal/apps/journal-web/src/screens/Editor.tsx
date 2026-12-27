@@ -287,7 +287,7 @@ export function Editor({
         )}
         <p className="flex h-8 min-w-0 flex-1 items-center gap-1.5 pl-1 text-[13px] whitespace-nowrap">
           <button type="button" onClick={onDetails} title="Journal details" className="flex h-full min-w-0 items-center truncate text-muted hover:text-ink">
-            {journalTitle(j)}
+            <span className="truncate">{journalTitle(j)}</span>
           </button>
           <button
             onClick={() => {
@@ -311,7 +311,7 @@ export function Editor({
         </span>
         <IconBtn icon="chevron-right" label="Next page" disabled={index >= days.length - 1} onClick={() => go(index + 1)} />
         {writable && right !== today && (
-          <button className="action" onClick={onToday}>
+          <button className="action journal-today" onClick={onToday}>
             Today
           </button>
         )}
