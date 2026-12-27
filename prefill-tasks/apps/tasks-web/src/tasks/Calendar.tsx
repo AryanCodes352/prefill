@@ -264,17 +264,19 @@ export function Calendar({
   const dragged = drag ? tasks.find((t) => t.id === drag.id) : undefined;
   const status = drag?.kind === "move" && drag.target ? `Moving to ${rangeTitle("day", [drag.target.day], drag.target.day)}${drag.target.min !== null ? `, ${timeLabel(toTime(drag.target.min))}` : ", no time"} · Esc to cancel` : drag?.kind === "resize" ? `Estimate ${durationLabel(Math.max(SNAP, snap(drag.est + ((drag.y - drag.startY) / HOUR) * 60)))}` : "";
 
+  const previousLabel = `Previous ${mode}`;
+  const nextLabel = `Next ${mode}`;
   const header = (
     <div className="flex flex-wrap items-center gap-3 max-md:gap-2 max-md:px-3 max-md:justify-between max-md:[&_button]:h-10 max-md:[&_button]:px-2">
       <h1 className="mr-auto text-[28px] font-semibold tracking-[-.02em] max-sm:w-full max-md:text-[22px]">{rangeTitle(mode, days, anchor)}</h1>
       <div className="flex border border-ink">
-        <button type="button" aria-label="Earlier" onClick={() => step(-1)} className="grid h-[30px] w-9 place-items-center [&>svg]:rotate-180">
+        <button type="button" aria-label={previousLabel} title={previousLabel} onClick={() => step(-1)} className="grid h-[30px] w-9 place-items-center [&>svg]:rotate-180">
           <Chevron />
         </button>
         <button type="button" onClick={() => anchor === today ? revealDay() : setAnchor(today)} className="h-[30px] border-x border-ink px-3 text-[13px] font-medium">
           Today
         </button>
-        <button type="button" aria-label="Later" onClick={() => step(1)} className="grid h-[30px] w-9 place-items-center">
+        <button type="button" aria-label={nextLabel} title={nextLabel} onClick={() => step(1)} className="grid h-[30px] w-9 place-items-center">
           <Chevron />
         </button>
       </div>
