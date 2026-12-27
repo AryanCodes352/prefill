@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { usePhone } from "../device";
+import { altName } from "../platform";
 import { dueLabel } from "./dates";
 import { Search, Swatch } from "./pixels";
 import { PATTERNS, type Entry, type List, type Task } from "./types";
@@ -99,7 +100,10 @@ export function Palette({
   const onKey = (e: React.KeyboardEvent) => {
     e.stopPropagation();
     if (e.key === "Escape") (e.preventDefault(), onClose());
-    else if (e.key === "ArrowDown" || (e.key === "n" && e.ctrlKey)) (e.preventDefault(), setAt((i) => Math.min(flat.length - 1, i + 1)));
+    else if (e.altKey && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      if (flat.length) setAt(e.key === "ArrowDown" ? flat.length - 1 : 0);
+    } else if (e.key === "ArrowDown" || (e.key === "n" && e.ctrlKey)) (e.preventDefault(), setAt((i) => Math.min(flat.length - 1, i + 1)));
     else if (e.key === "ArrowUp" || (e.key === "p" && e.ctrlKey)) (e.preventDefault(), setAt((i) => Math.max(0, i - 1)));
     else if (e.key === "Enter") (e.preventDefault(), choose(flat[at]));
   };
@@ -110,7 +114,7 @@ export function Palette({
     <div onKeyDown={onKey}>
       <div className="flex items-center gap-3 border-b border-ink px-4 py-3">
         <Search />
-        <input autoFocus aria-label="Search tasks, lists, tags and commands" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search" className="min-w-0 flex-1 bg-transparent text-[16px] outline-none" />
+        <input autoFocus aria-label="Search tasks, lists, tags and commands" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search" className="min-w-0 flex-1 bg-transparent text-[16px] outline-none" />
         <span className="font-mono text-[12px] text-muted max-md:hidden"># for tags, &gt; for commands</span>
       </div>
       <div ref={listRef} role="listbox" aria-label="Results" className="max-h-[min(440px,62dvh)] overflow-y-auto overscroll-contain py-1 pb-2">
@@ -169,6 +173,9 @@ export function Palette({
       <div className="flex gap-4 border-t border-hair bg-paper px-4 py-2 font-mono text-[12px] text-muted max-md:hidden">
         <span>
           <span className="kbd">↑</span> <span className="kbd">↓</span> move
+        </span>
+        <span>
+          <span className="kbd">{altName}</span> <span className="kbd">↑</span> <span className="kbd">↓</span> first/last
         </span>
         <span>
           <span className="kbd">Enter</span> open
