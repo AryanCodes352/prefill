@@ -120,7 +120,7 @@ export function Notebook({
             </option>
           ))}
         </select>
-        <label>
+        <label className="bk-review-filter">
           <input
             type="checkbox"
             checked={reviewOnly}
@@ -139,7 +139,7 @@ export function Notebook({
           <p>
             No matching marks need review.{" "}
             <button type="button" onClick={() => setReviewOnly(false)}>
-              Show all marks
+              Clear review filter
             </button>
           </p>
         ) : (

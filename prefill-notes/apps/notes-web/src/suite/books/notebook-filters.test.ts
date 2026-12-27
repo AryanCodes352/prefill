@@ -18,7 +18,6 @@ function makeMark(overrides: Partial<Mark> = {}): Mark {
     note: "",
     tags: "",
     color: "#f59e0b",
-    created: 1,
     updated: 1,
     ...overrides,
   };
@@ -141,7 +140,7 @@ test("reviewOnly filters to active flagged marks only, combines with other filte
       tags: "#study",
       page: 2,
       review: true,
-      deleted: 123,
+      deleted: true,
     }),
     name: "Book A",
     bookKey: "book-a",
