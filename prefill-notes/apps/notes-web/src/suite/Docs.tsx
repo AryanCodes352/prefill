@@ -15,6 +15,7 @@ import { modKey } from "../platform";
 import { base64ToBytes, type SharedAttachment } from "./share";
 import { bytes, download, isFile, type Data, type Item } from "./storage";
 import { docxBlob, type DocxEmbed } from "./docx";
+import { countWords, formatWordCount } from "./word-count";
 import { docDate } from "./docs-date";
 import { CodeBlockCopy } from "./code-block-copy";
 import { AttachmentErrorNotice, useAttachmentImage, useSheetPreview } from "./bits";
@@ -687,6 +688,7 @@ export function Docs({
   const [goalEdit, setGoalEdit] = useState<string | null>(null);
   const [headingsCount, setHeadingsCount] = useState(0);
   const [words, setWords] = useState(0);
+  const [selectedWords, setSelectedWords] = useState(0);
   const latest = useRef(data);
   latest.current = data;
   const changeRef = useRef(change);
@@ -728,8 +730,9 @@ export function Docs({
     if (!editor) return;
     const update = () => {
       refresh((n) => n + 1);
-      const text = editor.getText().trim();
-      setWords(text ? text.split(/\s+/).filter(Boolean).length : 0);
+      setWords(countWords(editor.getText()));
+      const { from, to, empty } = editor.state.selection;
+      setSelectedWords(empty ? 0 : countWords(editor.state.doc.textBetween(from, to, " ")));
       let n = 0;
       editor.state.doc.descendants((node) => {
         if (node.type.name === "heading" && node.attrs.level <= 3) n++;
@@ -1163,7 +1166,7 @@ export function Docs({
                   {h.text}
                 </button>
               ))}
-              <small>{words} words</small>
+              <small>{formatWordCount(words, selectedWords)}</small>
             </aside>
           )}
           <div className="doc-sheet">
@@ -1178,7 +1181,7 @@ export function Docs({
             <EditorContent editor={editor} />
             <footer className="doc-footer">
               <span>
-                {words} {words === 1 ? "word" : "words"} · {readMin} min read
+                {formatWordCount(words, selectedWords)} · {readMin} min read
               </span>
               {goal > 0 ? (
                 <span className="doc-goal" title={`Writing goal: ${goal} words`}>
