@@ -1088,3 +1088,10 @@
 .bk:not(:has(.bk-reader)) :is(.bk-notebook blockquote, .bk-panel blockquote) {
   font: 400 15px/1.5 var(--font-sans);
 }
+
+.bk .bk-review-filter {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  cursor: pointer;
+}
