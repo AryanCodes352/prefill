@@ -1440,6 +1440,7 @@ html[data-theme="dark"] .suite .file-glyph, html[data-theme="nord"] .suite .file
 .suite .fab { display: none; }
 .suite .bulk-bar { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 45; display: flex; align-items: center; gap: 4px; padding: 6px 8px; background: var(--ink); color: var(--paper); box-shadow: 3px 3px 0 color-mix(in srgb, var(--ink) 30%, transparent); white-space: nowrap; max-width: calc(100vw - 20px); overflow-x: auto; }
 .suite .bulk-bar b { font: 600 12px var(--font-mono); margin: 0 6px 0 4px; }
+.suite .bulk-bar .bulk-selection-summary { white-space: normal; overflow-wrap: anywhere; }
 .suite .bulk-bar button { color: var(--paper); padding: 5px 8px; font-size: 12.5px; }
 .suite .bulk-bar button:hover { background: color-mix(in srgb, var(--paper) 22%, transparent); }
 .suite .bulk-bar button.danger { color: #ffb4a8; }

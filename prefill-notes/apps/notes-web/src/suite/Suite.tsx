@@ -17,6 +17,8 @@ import { modKey } from "../platform";
 import { exportFolder } from "./export";
 import { moveWouldCycle } from "./move";
 import { confirmBulkTrash, planBulkTrash } from "./trash";
+import { selectedFileBytes } from "./bulk-selection";
+import { BulkSelectionSummary } from "./BulkSelectionSummary";
 import { scanDuplicateFiles, startDuplicateScan } from "./duplicates";
 import { Review } from "./Review";
 import { Docs } from "./Docs";
@@ -1115,6 +1117,8 @@ export default function Suite(props: Props) {
       return n;
     });
   const checkedItems = items.filter((i) => checked.has(i.id) && !i.data.driveTrash);
+  const checkedFiles = checkedItems.filter(isFile);
+  const fileBytes = APP_ID === "drive" ? selectedFileBytes(checkedFiles.map((i) => i.data.size)) : null;
   const allStarred = checkedItems.length > 0 && checkedItems.every((i) => i.data.star);
   const moveNodes = items.map((i) => ({ id: i.id, parent: i.data.parent ?? "" }));
   const checkedIds = new Set(checkedItems.map((i) => i.id));
@@ -1149,7 +1153,7 @@ export default function Suite(props: Props) {
     setChecked(new Set());
   }
   async function bulkDownload() {
-    for (const i of checkedItems.filter(isFile)) await download(i.data.name, new Blob([(await bytes(i)) as BlobPart]));
+    for (const i of checkedFiles) await download(i.data.name, new Blob([(await bytes(i)) as BlobPart]));
   }
   async function bulkMoveTo(target: string) {
     if (moveWouldCycle(moveNodes, checkedIds, target)) {
@@ -1928,11 +1932,11 @@ export default function Suite(props: Props) {
           )}
           {checked.size > 0 && (
             <div className="bulk-bar" role="region" aria-label="Bulk actions">
-              <b>{checked.size} selected</b>
+              {APP_ID === "drive" ? <BulkSelectionSummary count={checked.size} fileBytes={fileBytes} /> : <b>{checked.size} selected</b>}
               <button type="button" onClick={() => act(bulkStar)}>
                 {allStarred ? "★ Unstar" : "☆ Star"}
               </button>
-              {checkedItems.some(isFile) && (
+              {checkedFiles.length > 0 && (
                 <button type="button" onClick={() => act(bulkDownload)}>
                   ↓ Download
                 </button>
