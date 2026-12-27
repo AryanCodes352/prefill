@@ -3,6 +3,7 @@ import test from "node:test";
 import type { Item } from "../storage.ts";
 import { initial, type Reading } from "./model.ts";
 import {
+  describeBookStatus,
   filterLibraryBooks,
   pickContinueReading,
   type BookFormatFilter,
@@ -113,4 +114,35 @@ test("clearing format filter preserves search text when no books match", () => {
   });
   assert.equal(query, "Rust");
   assert.deepEqual(afterClear.map((i) => i.id), ["1"]);
+});
+
+test("describeBookStatus reflects downloaded state while keeping progress and Finished labels", () => {
+  const downloadedBook = makeBookItem("1", "offline.epub", "application/epub+zip");
+  const cloudBook = makeBookItem("2", "cloud.pdf", "application/pdf");
+  const finishedBook = makeBookItem("3", "done.pdf", "application/pdf");
+  const downloads = new Set<string>(["drive/1", "drive/3"]);
+
+  const inProgressReading: Reading = { ...initial("drive/1"), page: 2, total: 10 };
+  const unreadReading: Reading = { ...initial("drive/2"), total: 0 };
+  const finishedReading: Reading = { ...initial("drive/3"), finished: true, total: 10 };
+
+  assert.deepEqual(describeBookStatus(downloadedBook, inProgressReading, downloads, "drive/1"), {
+    statusLabel: "20% read",
+    downloaded: true,
+  });
+  assert.deepEqual(describeBookStatus(cloudBook, unreadReading, downloads, "drive/2"), {
+    statusLabel: "PDF",
+    downloaded: false,
+  });
+  assert.deepEqual(describeBookStatus(finishedBook, finishedReading, downloads, "drive/3"), {
+    statusLabel: "Finished",
+    downloaded: true,
+  });
+
+  // Removing download updates indicator while preserving reading progress
+  downloads.delete("drive/1");
+  assert.deepEqual(describeBookStatus(downloadedBook, inProgressReading, downloads, "drive/1"), {
+    statusLabel: "20% read",
+    downloaded: false,
+  });
 });

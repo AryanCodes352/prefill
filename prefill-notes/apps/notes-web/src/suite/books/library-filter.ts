@@ -1,5 +1,5 @@
 import type { Item } from "../storage.ts";
-import { format, matchesView, progressOrder, title, type BooksView, type Reading } from "./model.ts";
+import { format, matchesView, progress, progressOrder, title, type BooksView, type Reading } from "./model.ts";
 
 export type BookFormatFilter = "" | "PDF" | "EPUB";
 
@@ -48,4 +48,17 @@ export function pickContinueReading(
     return undefined;
   }
   return shown.find((i) => !getReading(i).finished && getReading(i).total);
+}
+
+export type BookCardStatus = {
+  statusLabel: string;
+  downloaded: boolean;
+};
+
+export function describeBookStatus(item: Item, reading: Reading, downloads: ReadonlySet<string>, key: string): BookCardStatus {
+  const statusLabel = reading.finished ? "Finished" : reading.total ? `${progress(reading)}% read` : format(item);
+  return {
+    statusLabel,
+    downloaded: downloads.has(key),
+  };
 }

@@ -26,7 +26,12 @@ import {
   type BuiltinView,
   type Reading,
 } from "./model";
-import { filterLibraryBooks, pickContinueReading, type BookFormatFilter } from "./library-filter";
+import {
+  describeBookStatus,
+  filterLibraryBooks,
+  pickContinueReading,
+  type BookFormatFilter,
+} from "./library-filter";
 import { Notebook } from "./Notebook";
 import "./books.css";
 import "./library-polish.css";
@@ -418,6 +423,7 @@ export default function Books({ me, onOpenSecurity, onLogout, onUsage }: ShellPr
   );
   const card = (i: Item, hero = false) => {
     const b = data(i);
+    const status = describeBookStatus(i, b, lib.downloads, bookKey(i));
     return (
       <article key={bookKey(i)} className={hero ? "bk-hero" : "bk-card"}>
         <button className="bk-open" onClick={() => open(i)}>
@@ -425,8 +431,13 @@ export default function Books({ me, onOpenSecurity, onLogout, onUsage }: ShellPr
           <div>
             <h3>{title(i, b)}</h3>
             {b.author && <p>{b.author}</p>}
-            <small>
-              {b.finished ? "Finished" : b.total ? progress(b) + "% read" : format(i)}
+            <small className="bk-meta">
+              <span>{status.statusLabel}</span>
+              {status.downloaded && (
+                <span className="bk-downloaded" aria-label="Downloaded on this device">
+                  Downloaded
+                </span>
+              )}
             </small>
             {!!b.total && <progress value={progress(b)} max="100" />}
             {hero && <span className="bk-resume">Resume</span>}
