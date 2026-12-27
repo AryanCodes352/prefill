@@ -17,6 +17,7 @@ import { modKey } from "../platform";
 import { exportFolder } from "./export";
 import { moveWouldCycle } from "./move";
 import { confirmBulkTrash, planBulkTrash } from "./trash";
+import { scanDuplicateFiles, startDuplicateScan } from "./duplicates";
 import { Review } from "./Review";
 import { Docs } from "./Docs";
 import {
@@ -714,6 +715,8 @@ export default function Suite(props: Props) {
   const [palette, setPalette] = useState(false);
   const [dupGroups, setDupGroups] = useState<Item[][] | null>(null);
   const [dupBusy, setDupBusy] = useState(false);
+  const [dupFailed, setDupFailed] = useState(0);
+  const [dupRetry, setDupRetry] = useState(0);
   const [uploads, setUploads] = useState<string[]>([]);
   const [transferring, busy] = useState(false);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
@@ -1035,43 +1038,21 @@ export default function Suite(props: Props) {
   useEffect(() => {
     if (view !== "Duplicates") {
       setDupGroups(null);
+      setDupFailed(0);
+      setDupBusy(false);
       return;
     }
-    let live = true;
     setDupBusy(true);
-    void (async () => {
-      const files = items.filter((i) => isFile(i) && !i.data.driveTrash);
-      const bySize = new Map<number, Item[]>();
-      for (const f of files) {
-        const b = itemBytes(f);
-        if (b > 0) bySize.set(b, [...(bySize.get(b) ?? []), f]);
-      }
-      const groups: Item[][] = [];
-      for (const same of bySize.values()) {
-        if (same.length < 2) continue;
-        const hashed = await Promise.all(
-          same.map(async (f) => {
-            try {
-              const b = await bytes(f);
-              const digest = await crypto.subtle.digest("SHA-256", b as unknown as BufferSource);
-              return { f, h: [...new Uint8Array(digest)].map((x) => x.toString(16).padStart(2, "0")).join("") };
-            } catch {
-              return null;
-            }
-          }),
-        );
-        const byHash = new Map<string, Item[]>();
-        hashed.forEach((x) => x && byHash.set(x.h, [...(byHash.get(x.h) ?? []), x.f]));
-        for (const g of byHash.values()) if (g.length > 1) groups.push(g);
-      }
-      if (!live) return;
-      setDupGroups(groups);
-      setDupBusy(false);
-    })();
-    return () => {
-      live = false;
-    };
-  }, [view, items]);
+    const files = items.filter((i) => isFile(i) && !i.data.driveTrash);
+    return startDuplicateScan(
+      () => scanDuplicateFiles(files, itemBytes, bytes),
+      ({ groups, failed }) => {
+        setDupGroups(groups);
+        setDupFailed(failed);
+        setDupBusy(false);
+      },
+    );
+  }, [view, items, dupRetry]);
   const dupIds = useMemo(() => new Set((dupGroups ?? []).flat().map((i) => i.id)), [dupGroups]);
 
   const visible = items
@@ -1685,6 +1666,13 @@ export default function Suite(props: Props) {
                   </div>
                 </div>
 
+                {view === "Duplicates" && dupFailed > 0 && (
+                  <div role="status" className="tools">
+                    Scan incomplete: {dupFailed} {dupFailed === 1 ? "file" : "files"} could not be checked. Any verified duplicates are shown below.
+                    {" "}<button type="button" disabled={dupBusy} onClick={() => setDupRetry((n) => n + 1)}>Retry scan</button>
+                  </div>
+                )}
+
                 {!search && !folder && view === "My files" && app === "docs" && <DocsHome docs={allDocs} onOpen={(i) => act(() => edit(i))} onCreate={() => act(() => create("docs"))} onTemplate={(t) => act(() => create("docs", undefined, t))} />}
                 {!search && !folder && view === "My files" && app === "sheets" && <SheetsHome sheets={allSheets} onOpen={(i) => act(() => edit(i))} onCreate={() => act(() => create("sheets"))} onTemplate={(t) => act(() => create("sheets", undefined, t))} />}
 
@@ -1899,7 +1887,9 @@ export default function Suite(props: Props) {
                             : view === "Duplicates"
                               ? dupBusy
                                 ? "Checking for duplicates…"
-                                : "No duplicates found"
+                                : dupFailed > 0
+                                  ? "Duplicate scan incomplete"
+                                  : "No duplicates found"
                               : view === "My files"
                                 ? "Nothing here yet"
                                 : view === "Images" || view === "PDFs" || view === "Large files" || view === "Recently modified"
