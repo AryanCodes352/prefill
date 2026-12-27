@@ -4,15 +4,17 @@ import type { Model } from "@ironcalc/wasm-xlsx";
 import "@ironcalc/workbook/style.css";
 import { EditorGlyph } from "./EditorGlyph";
 import { addView, encode, initialize, openWorkbook, sheetValues, type WorkbookData } from "./workbook";
-import { col, csv, selectionSummary } from "./grid";
+import { col, csv, selectionCsv, selectionSummary } from "./grid";
 import { MAX_CHART_CELLS, populatedBlock, readSelection, selectionFromRange, vizFrom, type Selection } from "./viz";
 import { download } from "./storage";
 import { selectionPng } from "./selection-png";
 import { burstOn } from "../celebrate";
 import { usePhone } from "../device";
 
+type ExportFormat = "xlsx" | "csv" | "selection-csv" | "png";
+
 export type SheetsApi = {
-  exportFile: (format: "xlsx" | "csv" | "png") => void;
+  exportFile: (format: ExportFormat) => void;
   addView: (action: "ascending" | "descending" | "matching") => void;
   openVisualize: () => void;
   newSheet: () => void;
@@ -87,10 +89,14 @@ function area(model: Model) {
   };
 }
 
-async function downloadSelection(book: Model, fail: (message: string) => void) {
+async function downloadSelection(book: Model, format: "selection-csv" | "png", fail: (message: string) => void) {
   try {
     const range = area(book);
     const name = book.getWorksheetsProperties()[range.sheet].name;
+    if (format === "selection-csv") {
+      download(name + "-selection.csv", new Blob([selectionCsv(book, range)], { type: "text/csv" }));
+      return;
+    }
     const theme = palette();
     const png = await selectionPng(book, range, {
       paper: theme["--palette-common-white"],
@@ -100,7 +106,9 @@ async function downloadSelection(book: Model, fail: (message: string) => void) {
     });
     download(name + ".png", png);
   } catch (error) {
-    fail(error instanceof RangeError ? error.message : "Could not save this selection as a PNG. Try a smaller range.");
+    if (error instanceof RangeError) fail(error.message);
+    else if (format === "selection-csv") fail("Could not save this selection as CSV. Try a smaller range.");
+    else fail("Could not save this selection as a PNG. Try a smaller range.");
   }
 }
 
@@ -762,10 +770,10 @@ export default function Sheets({
   }, [model]);
 
   const exportFile = useCallback(
-    (format: "xlsx" | "csv" | "png") => {
+    (format: ExportFormat) => {
       const book = modelRef.current;
       if (!book) return;
-      if (format === "png") return void downloadSelection(book, fail);
+      if (format === "png" || format === "selection-csv") return void downloadSelection(book, format, fail);
       try {
         if (format === "xlsx") {
           const f = fitRef.current;
@@ -958,6 +966,7 @@ export default function Sheets({
         <div className="doc-menu-label">Download</div>
         <button type="button" role="menuitem" onClick={() => { exportFile("xlsx"); setMenu(null); }}>Excel (.xlsx)</button>
         <button type="button" role="menuitem" onClick={() => { exportFile("csv"); setMenu(null); }}>CSV (.csv)</button>
+        <button type="button" role="menuitem" onClick={() => { exportFile("selection-csv"); setMenu(null); }}>Selection (.csv)</button>
         <button type="button" role="menuitem" onClick={() => { exportFile("png"); setMenu(null); }}>Selection (.png)</button>
       </div>
     ) : id === "edit" ? (
@@ -1292,7 +1301,10 @@ export function SheetsView({ data }: { data: WorkbookData & { name: string } }) 
         <button type="button" onClick={() => exportFile("csv")}>
           Download values · CSV
         </button>
-        <button type="button" onClick={() => void downloadSelection(model, fail)}>
+        <button type="button" onClick={() => void downloadSelection(model, "selection-csv", fail)}>
+          Download selection · CSV
+        </button>
+        <button type="button" onClick={() => void downloadSelection(model, "png", fail)}>
           Download selection · PNG
         </button>
       </div>

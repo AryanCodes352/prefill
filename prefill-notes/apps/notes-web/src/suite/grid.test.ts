@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseCSV, insert, csv, position, col } from "./grid.ts";
+import { parseCSV, insert, csv, position, col, selectionCsv } from "./grid.ts";
 import { readFileSync } from "node:fs";
 import { initSync, Model } from "@ironcalc/wasm-xlsx";
 import { addView, encode, openWorkbook, sheetValues } from "./workbook.ts";
@@ -21,6 +21,31 @@ test("quoted CSV and safe export", () => {
   const cells = insert({}, parseCSV(input));
   assert.deepEqual(parseCSV(csv(cells)), parseCSV(input));
   assert.equal(csv({ A1: "=SUM(A2)" }), '"\'=SUM(A2)"');
+});
+test("selection CSV keeps the exact rectangle, quoted text and calculated values", () => {
+  const cells = { A1: "outside", B2: 'Blue, "A4"', C2: "two\nlines", B3: "6", C3: "=B3*2", E4: "outside" };
+  const model = openWorkbook({ tabs: [{ name: "Other", cells: {} }, { name: "Supplies", cells }] });
+  try {
+    const text = selectionCsv(model, { sheet: 1, row: 2, column: 2, width: 3, height: 3 });
+    assert.deepEqual(parseCSV(text), [
+      ['Blue, "A4"', "two\nlines", ""],
+      ["6", "12", ""],
+      ["", "", ""],
+    ]);
+  } finally {
+    model.free();
+  }
+});
+test("selection CSV includes cells beyond the summary sample and rejects oversized ranges before reading", () => {
+  const area = { sheet: 0, row: 7, column: 2, width: 1, height: 2001 };
+  const book = { getFormattedCellValue: (_sheet: number, row: number) => row === 2007 ? "=text" : "" };
+  const rows = parseCSV(selectionCsv(book, area));
+  assert.equal(rows.length, 2001);
+  assert.deepEqual(rows.at(-1), ["'=text"]);
+  assert.throws(
+    () => selectionCsv({ getFormattedCellValue: () => assert.fail() }, { ...area, width: 3, height: 1048576 }),
+    /too large/,
+  );
 });
 test("ranges, precedence, cycles and conditional evaluation", () => {
   const result = calculate({

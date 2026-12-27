@@ -1,3 +1,5 @@
+import type { Area, Model } from "@ironcalc/wasm-xlsx";
+
 export type Cells = Record<string, string>;
 export type Tab = { name: string; cells: Cells };
 export function col(n: number): string {
@@ -59,10 +61,19 @@ export function extent(cells: Cells) {
 }
 export function csv(cells: Cells) {
   const [w, h] = extent(cells);
-  if (w * h > 3000000) throw Error("Range too large to export");
+  return csvRange(w, h, (i, j) => cells[col(j) + (i + 1)] ?? "");
+}
+
+// Read the entire selection, including empty edges, independently of the chart and summary sample.
+export function selectionCsv(book: Pick<Model, "getFormattedCellValue">, area: Area) {
+  return csvRange(area.width, area.height, (i, j) => book.getFormattedCellValue(area.sheet, area.row + i, area.column + j));
+}
+
+function csvRange(w: number, h: number, value: (row: number, column: number) => string) {
+  if (w * h > 3000000) throw new RangeError("Range too large to export. Select up to 3,000,000 cells for CSV.");
   return Array.from({ length: h }, (_, i) =>
     Array.from({ length: w }, (_, j) => {
-      let s = cells[col(j) + (i + 1)] ?? "";
+      let s = value(i, j);
       if (/^\s*[=+@-]/.test(s) && !Number.isFinite(Number(s))) s = "'" + s;
       return '"' + s.replaceAll('"', '""') + '"';
     }).join(","),
