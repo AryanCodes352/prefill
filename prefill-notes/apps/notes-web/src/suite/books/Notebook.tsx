@@ -2,7 +2,7 @@ import { useState, useRef, useLayoutEffect } from "react";
 import { download, type Item } from "../storage";
 import { noteNumbers, readingOrder, bookKey, title, colors, tags, type Mark } from "./model";
 import { buildNotebookExport, describeExportSelection } from "./notebook-export";
-import { hasActiveNotebookFilters } from "./notebook-filters";
+import { filterNotebookRows, hasActiveNotebookFilters } from "./notebook-filters";
 import type { Library } from "./library";
 export function Notebook({
   lib,
@@ -24,6 +24,7 @@ export function Notebook({
   const [q, search] = useState(filters?.q || ""),
     [kind, setKind] = useState(filters?.kind || ""),
     [color, paint] = useState(filters?.color || ""),
+    [reviewOnly, setReviewOnly] = useState(Boolean(filters?.reviewOnly)),
     [notes, include] = useState(true);
   useLayoutEffect(() => {
     const host = el.current?.closest("main,aside");
@@ -31,36 +32,30 @@ export function Notebook({
   }, []);
   useLayoutEffect(() => {
     const host = el.current?.closest("main,aside");
-    const keep = () => lib.filters.set(scope, { file, tag, page, q, kind, color, top: host?.scrollTop || 0 });
+    const keep = () =>
+      lib.filters.set(scope, { file, tag, page, q, kind, color, reviewOnly, top: host?.scrollTop || 0 });
     keep();
     host?.addEventListener("scroll", keep);
     return () => host?.removeEventListener("scroll", keep);
-  }, [scope, file, tag, page, q, kind, color]);
+  }, [scope, file, tag, page, q, kind, color, reviewOnly]);
   const [chosen, pick] = useState<string[]>([]);
-  const hasFilters = hasActiveNotebookFilters({ file, tag, page, kind, color }, Boolean(edit));
+  const hasFilters = hasActiveNotebookFilters({ file, tag, page, kind, color, reviewOnly }, Boolean(edit));
   function resetFilters() {
     filter("");
     chooseTag("");
     choosePage("");
     setKind("");
     paint("");
+    setReviewOnly(false);
   }
   const all = items.flatMap((i) =>
     (lib.books.get(bookKey(i))?.marks || [])
       .filter((m) => !m.deleted)
-      .map((m) => ({ m, i, name: title(i, lib.books.get(bookKey(i))) })),
+      .map((m) => ({ m, i, bookKey: bookKey(i), name: title(i, lib.books.get(bookKey(i))) })),
   );
-  const rows = all
-    .filter(
-      ({ m, name, i }) =>
-        (!file || bookKey(i) === file) &&
-        (!tag || tags(m.tags).includes(tag)) &&
-        (!page || String(m.page + 1) === page) &&
-        (!kind || m.kind === kind) &&
-        (!color || m.color === color) &&
-        [name, m.note, m.quote, m.tags, m.page + 1].join(" ").toLowerCase().includes(q.toLowerCase()),
-    )
-    .sort((a, b) => (edit ? readingOrder(a.m, b.m) : b.m.updated - a.m.updated));
+  const rows = filterNotebookRows(all, { file, tag, page, q, kind, color, reviewOnly }).sort((a, b) =>
+    edit ? readingOrder(a.m, b.m) : b.m.updated - a.m.updated,
+  );
   const exportRows = rows.map(({ m, name, i }) => ({ m, name, bookKey: bookKey(i) }));
   const selectionState = describeExportSelection(exportRows, chosen);
   function save(json: boolean) {
@@ -125,12 +120,31 @@ export function Notebook({
             </option>
           ))}
         </select>
+        <label>
+          <input
+            type="checkbox"
+            checked={reviewOnly}
+            onChange={(e) => setReviewOnly(e.target.checked)}
+          />{" "}
+          Needs review only
+        </label>
         <button type="button" disabled={!hasFilters} onClick={resetFilters}>
           Reset filters
         </button>
       </div>
       {!rows.length ? (
-        <p>{all.length ? "No matching marks." : "Select a passage to highlight it or add a note."}</p>
+        !all.length ? (
+          <p>Select a passage to highlight it or add a note.</p>
+        ) : reviewOnly ? (
+          <p>
+            No matching marks need review.{" "}
+            <button type="button" onClick={() => setReviewOnly(false)}>
+              Show all marks
+            </button>
+          </p>
+        ) : (
+          <p>No matching marks.</p>
+        )
       ) : (
         <>
           <details>
