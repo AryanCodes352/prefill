@@ -4,6 +4,7 @@ import { vault } from "../../crypto/client";
 import { local } from "../local";
 import { bytes, catalog, checkUpdates, sources, type Item } from "../storage";
 import { bookKey, initial, merge, type Reading, type RecordRow } from "./model";
+import type { NotebookFilterState } from "./notebook-filters";
 
 type Draft = { id: string; ciphertext: string };
 async function identity(file: string) {
@@ -13,7 +14,7 @@ async function identity(file: string) {
 }
 export class Library {
   items: Item[] = [];
-  filters = new Map<string, { q: string; kind: string; color: string; file: string; tag: string; page: string; top: number }>();
+  filters = new Map<string, NotebookFilterState>();
   books = new Map<string, Reading>();
   records = new Map<string, RecordRow>();
   downloads = new Set<string>();

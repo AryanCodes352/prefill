@@ -1,10 +1,28 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  filterNotebookRows,
   hasActiveNotebookFilters,
   resetNotebookFilters,
   type NotebookFilterState,
 } from "./notebook-filters.ts";
+import { buildNotebookExport } from "./notebook-export.ts";
+import type { Mark } from "./model.ts";
+
+function makeMark(overrides: Partial<Mark> = {}): Mark {
+  return {
+    id: "m1",
+    kind: "highlight",
+    page: 0,
+    quote: "Sample passage",
+    note: "",
+    tags: "",
+    color: "#f59e0b",
+    created: 1,
+    updated: 1,
+    ...overrides,
+  };
+}
 
 test("resetNotebookFilters clears book, tag, location, mark type, and color while keeping search text", () => {
   const active: NotebookFilterState = {
@@ -14,6 +32,7 @@ test("resetNotebookFilters clears book, tag, location, mark type, and color whil
     q: "quantum",
     kind: "Highlight",
     color: "#f59e0b",
+    reviewOnly: true,
     top: 240,
   };
 
@@ -26,6 +45,7 @@ test("resetNotebookFilters clears book, tag, location, mark type, and color whil
     q: "quantum",
     kind: "",
     color: "",
+    reviewOnly: false,
     top: 240,
   });
   assert.equal(hasActiveNotebookFilters(reset, false), false);
@@ -40,6 +60,7 @@ test("reader notebook ignores library book filter and stays independent from lib
     q: "architecture",
     kind: "Note",
     color: "#3b82f6",
+    reviewOnly: true,
     top: 0,
   };
   const readerState: NotebookFilterState = {
@@ -49,6 +70,7 @@ test("reader notebook ignores library book filter and stays independent from lib
     q: "theorem",
     kind: "Highlight",
     color: "#f59e0b",
+    reviewOnly: true,
     top: 120,
   };
 
@@ -66,6 +88,7 @@ test("reader notebook ignores library book filter and stays independent from lib
     q: "theorem",
     kind: "",
     color: "",
+    reviewOnly: false,
     top: 120,
   });
   assert.equal(hasActiveNotebookFilters(store.get("book-1")!, true), false);
@@ -83,6 +106,7 @@ test("persisted reset state stays cleared after navigating away and returning", 
     q: "summary",
     kind: "Bookmark",
     color: "#10b981",
+    reviewOnly: true,
     top: 50,
   };
   store.set("library", initial);
@@ -96,4 +120,78 @@ test("persisted reset state stays cleared after navigating away and returning", 
   assert.equal(restored.page, "");
   assert.equal(restored.kind, "");
   assert.equal(restored.color, "");
+  assert.equal(restored.reviewOnly, false);
+});
+
+test("reviewOnly filters to active flagged marks only, combines with other filters, and scopes export", () => {
+  const normal = {
+    m: makeMark({ id: "normal", quote: "Alpha insight", tags: "#study", page: 2, review: false }),
+    name: "Book A",
+    bookKey: "book-a",
+  };
+  const flagged = {
+    m: makeMark({ id: "flagged", quote: "Alpha check again", tags: "#study", page: 2, review: true }),
+    name: "Book A",
+    bookKey: "book-a",
+  };
+  const deletedFlagged = {
+    m: makeMark({
+      id: "deleted-flagged",
+      quote: "Alpha deleted",
+      tags: "#study",
+      page: 2,
+      review: true,
+      deleted: 123,
+    }),
+    name: "Book A",
+    bookKey: "book-a",
+  };
+  const otherBookFlagged = {
+    m: makeMark({ id: "other-flagged", quote: "Beta check", tags: "#other", page: 4, review: true }),
+    name: "Book B",
+    bookKey: "book-b",
+  };
+  const all = [normal, flagged, deletedFlagged, otherBookFlagged];
+
+  // With reviewOnly on, only active flagged marks appear (never deleted or unflagged)
+  const reviewOnlyRows = filterNotebookRows(all, {
+    file: "",
+    tag: "",
+    page: "",
+    q: "",
+    kind: "",
+    color: "",
+    reviewOnly: true,
+  });
+  assert.deepEqual(
+    reviewOnlyRows.map((r) => r.m.id),
+    ["flagged", "other-flagged"],
+  );
+
+  // Combines with query and other filters
+  const combined = filterNotebookRows(all, {
+    file: "book-a",
+    tag: "#study",
+    page: "3",
+    q: "alpha",
+    kind: "highlight",
+    color: "#f59e0b",
+    reviewOnly: true,
+  });
+  assert.deepEqual(
+    combined.map((r) => r.m.id),
+    ["flagged"],
+  );
+
+  // Filtered export includes only the active flagged mark
+  const exported = buildNotebookExport(combined, [], {
+    json: true,
+    includeNotes: true,
+    origin: "https://prefill.example",
+  });
+  assert.ok(exported);
+  assert.equal(exported.count, 1);
+  assert.match(exported.text, /Alpha check again/);
+  assert.doesNotMatch(exported.text, /Alpha insight/);
+  assert.doesNotMatch(exported.text, /Alpha deleted/);
 });
