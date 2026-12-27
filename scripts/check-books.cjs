@@ -118,6 +118,7 @@ const epub = zipSync({
     await p.getByLabel("Options for Coastal surveys").click();
     await click("Download to device");
     await p.waitForSelector("dialog[open]", { state: "hidden" });
+    await p.locator(".bk-hero .bk-downloaded").waitFor();
     await p.context().setOffline(true);
     await p.reload();
     await p.fill("[name=password]", "example-qa-test-2026");
@@ -171,6 +172,8 @@ const epub = zipSync({
     await p.keyboard.press("Escape");
     await p.getByLabel("Back to library").click();
     await p.locator(".bk-nav button").filter({ hasText: "Notebook" }).click();
+    await p.getByLabel("Needs review only").check();
+    await click("Clear review filter");
     await click("Compare with spring survey");
     await p.waitForSelector(".bk-box");
     await p.getByLabel("Back to library").click();
