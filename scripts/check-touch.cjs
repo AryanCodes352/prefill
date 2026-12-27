@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 
 const origin = "http://127.0.0.1:19405";
-const sizes = [[390,844], [844,390], [768,1024], [1024,768], [820,1180], [1180,820], [320,568], [667,320]];
+const sizes = [[1440,900], [390,844], [844,390], [768,1024], [1024,768], [820,1180], [1180,820], [320,568], [667,320]];
 
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN });
@@ -132,7 +132,16 @@ const sizes = [[390,844], [844,390], [768,1024], [1024,768], [820,1180], [1180,8
         assert.deepEqual(overflow, [], app + " " + width + "px " + JSON.stringify(overflow));
         if (app === "notes" || app === "docs") await page.waitForSelector(".ProseMirror:visible");
         if (app === "journal") await page.waitForSelector("textarea.ink:visible");
-        if (app === "tasks") await page.waitForSelector('[aria-label="Calendar view"]');
+        if (app === "tasks") {
+          const today = page.locator('span[aria-current="date"]').first();
+          await today.waitFor();
+          const bounds = await today.boundingBox();
+          assert(bounds && bounds.x >= 56 && bounds.x + bounds.width <= width + 1, "Today outside week at " + width);
+        }
+        if (app === "journal" && width === 320) {
+          const name = page.locator('.journal-nav [title="Journal details"] span');
+          assert(await name.evaluate(el => el.scrollWidth <= el.clientWidth), "Daily title clipped");
+        }
         if (app === "sheets") await page.waitForSelector(".ic-worksheet-sheet-container:visible");
         if (app === "drive") await page.waitForSelector(".listing-name:visible");
       }
