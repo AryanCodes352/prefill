@@ -1053,6 +1053,7 @@ export default function Suite(props: Props) {
       },
     );
   }, [view, items, dupRetry]);
+  const extraCopies = dupGroups?.reduce((total, group) => total + group.length - 1, 0) ?? 0;
   const dupIds = useMemo(() => new Set((dupGroups ?? []).flat().map((i) => i.id)), [dupGroups]);
 
   const visible = items
@@ -1618,7 +1619,9 @@ export default function Suite(props: Props) {
                       {view === "Duplicates"
                         ? dupBusy
                           ? "Checking for identical files…"
-                          : `${dupGroups?.length ?? 0} duplicate ${dupGroups?.length === 1 ? "group" : "groups"} found · ${dupIds.size} files use extra space`
+                          : dupFailed && !dupGroups?.length
+                            ? "Scan incomplete"
+                            : `${dupGroups?.length ?? 0} ${dupFailed ? "verified" : "duplicate"} ${dupGroups?.length === 1 ? "group" : "groups"} · ${extraCopies} extra ${extraCopies === 1 ? "copy" : "copies"}`
                         : view === "Attachments"
                           ? "Files that belong to other prefill apps"
                           : folder
@@ -1703,7 +1706,7 @@ export default function Suite(props: Props) {
                           <span />
                           <span />
                         </div>
-                        {visible.map((i) => {
+                        {visible.map((i, index) => {
                           const d = i.data;
                           const t = d.type;
                           const kind = kindOf(i);
@@ -1795,14 +1798,14 @@ export default function Suite(props: Props) {
                           );
                           if (view === "Duplicates" && dupGroups) {
                             const g = dupGroups.find((grp) => grp.some((x) => x.id === i.id));
-                            const first = g && g[0].id === i.id;
+                            const first = g && !g.some((file) => file.id === visible[index - 1]?.id);
                             return (
                               <div key={i.id} className="dup-item">
                                 {first && (
                                   <div className="dup-head">
                                     <b>{g!.length} identical copies</b>
                                     <span>
-                                      {g!.length - 1} extra {g!.length - 1 === 1 ? "copy uses" : "copies use"} {fmtBytes(itemBytes(g![0]) * (g!.length - 1))}. Each one shows where it is used below; remove the copies you don't need.
+                                      {g!.length - 1} extra {g!.length - 1 === 1 ? "copy uses" : "copies use"} {fmtBytes(itemBytes(g![0]) * (g!.length - 1))}. Check where each file is used before removing copies.
                                     </span>
                                   </div>
                                 )}
